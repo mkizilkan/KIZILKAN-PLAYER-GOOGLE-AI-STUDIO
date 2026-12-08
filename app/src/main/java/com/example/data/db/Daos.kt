@@ -43,6 +43,12 @@ interface PlaylistDao {
     @Query("UPDATE playlists SET liveCount = :live, vodCount = :vod, seriesCount = :series, lastUpdatedAt = :updatedAt WHERE id = :id")
     suspend fun updateCounts(id: String, live: Int, vod: Int, series: Int, updatedAt: Long)
 
+    @Query("UPDATE playlists SET sortOrder = :order WHERE id = :id")
+    suspend fun updateSortOrder(id: String, order: Int)
+
+    @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM playlists")
+    suspend fun maxSortOrder(): Int
+
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun deleteById(id: String)
 }

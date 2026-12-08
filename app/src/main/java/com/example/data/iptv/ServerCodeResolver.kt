@@ -249,14 +249,37 @@ object ServerCodeResolver {
         }
 
         return runCatching {
-            val bytes = runCatching {
-                java.util.Base64.getDecoder().decode(raw)
-            }.getOrElse {
-                Base64.decode(raw, Base64.DEFAULT)
-            }
+            val bytes = decodeBase64Compat(raw) ?: return null
             val text = String(bytes, Charsets.UTF_8).trim()
             if (text.contains("http", true) || text.contains("|") || text.startsWith("{")) text else null
         }.getOrNull()
+    }
+
+    /** API-24+ and pure-JVM safe RFC 4648 Base64 decoder (zero API 26 NewApi dependency). */
+    private fun decodeBase64Compat(input: String): ByteArray? {
+        val clean = input.filter { !it.isWhitespace() }
+        if (clean.isEmpty()) return null
+        val out = java.io.ByteArrayOutputStream((clean.length * 3) / 4)
+        var buffer = 0
+        var bits = 0
+        for (ch in clean) {
+            if (ch == '=') break
+            val v = when (ch) {
+                in 'A'..'Z' -> ch.code - 'A'.code
+                in 'a'..'z' -> ch.code - 'a'.code + 26
+                in '0'..'9' -> ch.code - '0'.code + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            buffer = (buffer shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out.write((buffer shr bits) and 0xFF)
+            }
+        }
+        return out.toByteArray()
     }
 
     private fun normalizeHttpUrl(raw: String): String {

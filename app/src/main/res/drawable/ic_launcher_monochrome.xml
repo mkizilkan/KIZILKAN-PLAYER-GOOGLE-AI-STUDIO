@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- KIZILKAN ay-yildiz (Turk Bayragi Kanunu oranlari) - ELITE ile ayni geometri -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M64.067,43.256 A20.09,20.09 0 1,0 64.067,64.744 A16.072,16.072 0 1,1 64.067,43.256 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M62.828,54 L69.769,56.255 L69.769,63.554 L74.059,57.649 L81,59.904 L76.71,54 L81,48.096 L74.059,50.351 L69.769,44.446 L69.769,51.745 Z" />
+</vector>

@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.Context
@@ -10,32 +11,53 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.prefs.ColoredKey
@@ -101,7 +123,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
 
         val hardwareIsTv = detectTvDevice(this)
         handleShortcutIntent(intent)
@@ -122,7 +147,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (viewModel.isPlayerOpen.value && !viewModel.playbackState.value.isCasting) {
+        if (viewModel.isPlayerOpen.value &&
+            !viewModel.playbackState.value.isCasting &&
+            !viewModel.settings.value.backgroundPlaybackEnabled
+        ) {
             enterAppPiP()
         }
     }
@@ -172,7 +200,7 @@ private fun KizilkanAppRoot(
     onEnterPiP: () -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val playlists by viewModel.sortedPlaylists.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
     val recent by viewModel.recent.collectAsStateWithLifecycle()
@@ -202,6 +230,31 @@ private fun KizilkanAppRoot(
     var actionSheetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var groupDialogItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var askedNotifPerm by remember { mutableStateOf(false) }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Graceful whether granted or denied */ }
+
+    val ensureNotificationPermissionIfNeeded: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !askedNotifPerm) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                askedNotifPerm = true
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(catalogState.isImporting, settings.backgroundPlaybackEnabled) {
+        if (catalogState.isImporting || settings.backgroundPlaybackEnabled) {
+            ensureNotificationPermissionIfNeeded()
+        }
+    }
 
     LaunchedEffect(catalogState.toastMessage) {
         if (catalogState.toastMessage.isNotBlank()) {
@@ -467,7 +520,16 @@ private fun KizilkanAppRoot(
                         onRefresh = viewModel::refreshPlaylist,
                         onDelete = viewModel::deletePlaylist,
                         onAddNew = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
-                        onRunHealthCheck = { activeRoute = ActiveModalRoute.PROXY_HEALTH }
+                        onRunHealthCheck = { activeRoute = ActiveModalRoute.PROXY_HEALTH },
+                        sortMode = com.example.ui.screens.PlaylistSortMode.fromKey(settings.playlistSortMode),
+                        pinnedFirst = settings.playlistPinnedFirst,
+                        pinnedIds = settings.playlistPinnedIds,
+                        onSortModeChange = viewModel::setPlaylistSortMode,
+                        onPinnedFirstChange = viewModel::setPlaylistPinnedFirst,
+                        onTogglePin = viewModel::togglePlaylistPinned,
+                        onMove = viewModel::movePlaylist,
+                        onMoveTop = viewModel::movePlaylistToTop,
+                        onMoveBottom = viewModel::movePlaylistToBottom
                     )
                 }
                 ActiveModalRoute.EDIT_PLAYLIST -> {
@@ -535,7 +597,8 @@ private fun KizilkanAppRoot(
                         onClose = { activeRoute = ActiveModalRoute.NONE },
                         onAddFile = { viewModel.addLocalMediaEntry(it.uri, it.name, it.mimeType) },
                         onPlayLocal = viewModel::playLocalMedia,
-                        onCastLocalPhoto = viewModel::castLocalPhoto
+                        onCastLocalPhoto = viewModel::castLocalPhoto,
+                        onRemoveFile = viewModel::removeLocalMediaEntry
                     )
                 }
                 ActiveModalRoute.PROFILE_SELECT -> {
@@ -639,7 +702,12 @@ private fun KizilkanAppRoot(
                         onOpenWelcomeWizard = { activeRoute = ActiveModalRoute.WELCOME_WIZARD },
                         onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER },
                         onSetBulkAccountAddEnabled = viewModel::setBulkAccountAddEnabled,
-                        onSetFirebaseCodeSourceUrl = viewModel::setFirebaseCodeSourceUrl
+                        onSetFirebaseCodeSourceUrl = viewModel::setFirebaseCodeSourceUrl,
+                        onSetBackgroundPlayback = { enabled ->
+                            if (enabled) ensureNotificationPermissionIfNeeded()
+                            viewModel.setBackgroundPlaybackEnabled(enabled)
+                        },
+                        onDriveAuthFailed = viewModel::reportDriveAuthFailure
                     )
                 }
                 ActiveModalRoute.PLAYLIST_TRANSFER -> {
@@ -654,7 +722,8 @@ private fun KizilkanAppRoot(
                         onRefreshDriveInbox = viewModel::refreshDriveTransferInbox,
                         onSendToDriveInbox = viewModel::sendPlaylistsToDriveInbox,
                         onReceiveFromDriveInbox = viewModel::receivePlaylistsFromDriveInbox,
-                        onShowMessage = viewModel::showToast
+                        onShowMessage = viewModel::showToast,
+                        onDriveAuthFailed = viewModel::reportDriveAuthFailure
                     )
                 }
                 ActiveModalRoute.WELCOME_WIZARD, ActiveModalRoute.NONE -> Unit
@@ -714,6 +783,7 @@ private fun KizilkanAppRoot(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
+                        .statusBarsPadding()
                         .padding(24.dp)
                 ) {
                     Text(
@@ -786,9 +856,125 @@ private fun KizilkanAppRoot(
                 )
             }
 
+            // Duplicate Account on Add Dialog (same account with different DNS)
+            catalogState.pendingDuplicateAdd?.let { dup ->
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissPendingDuplicateAdd,
+                    containerColor = palette.surface,
+                    title = {
+                        Text(
+                            "Bu Hesap Zaten Kayıtlı",
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "\"${dup.existingPlaylist.name}\" listesi aynı hesap bilgisiyle zaten kayıtlı. Yeni adres (${dup.newHost}) mevcut hesaba yedek DNS olarak eklensin mi?",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                "Yedek DNS olarak eklerseniz mevcut favorileriniz, izleme geçmişiniz ve özel sıralamanız korunur.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    viewModel.dismissPendingDuplicateAdd()
+                                    dup.onAppendBackupDns()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                modifier = Modifier.fillMaxWidth().testTag("duplicate_add_as_backup_dns_btn")
+                            ) {
+                                Text("Mevcut Hesaba Yedek DNS Olarak Ekle")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.dismissPendingDuplicateAdd()
+                                    dup.onAddSeparately()
+                                },
+                                modifier = Modifier.fillMaxWidth().testTag("duplicate_add_separately_btn")
+                            ) {
+                                Text("Yine de Ayrı Liste Olarak Ekle")
+                            }
+                            TextButton(
+                                onClick = viewModel::dismissPendingDuplicateAdd,
+                                modifier = Modifier.align(Alignment.End).testTag("duplicate_add_cancel_btn")
+                            ) {
+                                Text("İptal")
+                            }
+                        }
+                    }
+                )
+            }
+
+            // H3: Non-destructive DB Migration Error Overlay (never wipes user database)
+            catalogState.dbMigrationError?.let { errMsg ->
+                Surface(
+                    color = palette.background,
+                    modifier = Modifier.fillMaxSize().testTag("db_migration_error_overlay")
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(28.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "Veritabanı Sürüm Uyuşmazlığı",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = palette.danger,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Kayıtlı listeleriniz, favorileriniz ve profilleriniz güvende tutulmak için veritabanı otomatik olarak silinmedi.",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textPrimary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            errMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val report = runCatching { viewModel.flightRecorder.exportMarkdown() }
+                                        .getOrElse { "DB Migration Error: $errMsg" }
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "KIZILKAN Player DB Hata Raporu")
+                                        putExtra(Intent.EXTRA_TEXT, report)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Tanılama Raporunu Paylaş"))
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            modifier = Modifier.testTag("db_migration_export_btn")
+                        ) {
+                            Text("Tanılama Kaydını Dışa Aktar")
+                        }
+                    }
+                }
+            }
+
             SnackbarHost(
                 hostState = snackbarHostState,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(16.dp)
             )
         }
     }

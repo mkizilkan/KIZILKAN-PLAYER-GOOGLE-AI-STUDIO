@@ -37,6 +37,7 @@ interface MpvCallbacks {
  * - cache-pause=no on live IPTV streams so frames render immediately
  * - Single audio ownership lock across instances
  */
+@android.annotation.SuppressLint("ViewConstructor")
 class KizilkanMpvSurfaceView(
     context: Context,
     private val callbacks: MpvCallbacks

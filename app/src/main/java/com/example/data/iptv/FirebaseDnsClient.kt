@@ -260,7 +260,8 @@ object FirebaseDnsClient {
         host: String,
         username: String,
         password: String,
-        timeoutMs: Long
+        timeoutMs: Long,
+        customUserAgent: String = ""
     ): XtreamProbeOutcome = withContext(Dispatchers.IO) {
         val base = FirebaseDnsDirectory.canonicalPanelHost(host) ?: return@withContext XtreamProbeOutcome(ProbeState.TEMPORARY)
         val u = URLEncoder.encode(username, "UTF-8")
@@ -270,7 +271,7 @@ object FirebaseDnsClient {
         try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", HttpClients.DEFAULT_UA)
+                .header("User-Agent", customUserAgent.ifBlank { HttpClients.DEFAULT_UA })
                 .header("Accept", "application/json")
                 .get()
                 .build()
@@ -327,9 +328,97 @@ object FirebaseDnsClient {
     }
 
     /**
+     * Streaming JSON top-level object counter for Xtream array endpoints (`get_live_streams`,
+     * `get_vod_streams`, `get_series`). Counts elements directly from Reader without loading
+     * huge payloads into memory.
+     */
+    private fun countTopLevelJsonObjects(reader: java.io.Reader): Int? {
+        val buf = CharArray(8192)
+        var startedArray = false
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var count = 0
+        while (true) {
+            val read = reader.read(buf)
+            if (read <= 0) break
+            for (i in 0 until read) {
+                val c = buf[i]
+                if (!startedArray) {
+                    if (c.isWhitespace()) continue
+                    if (c == '[') {
+                        startedArray = true
+                        continue
+                    } else {
+                        return null
+                    }
+                }
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> {
+                        if (depth == 0) count++
+                        depth++
+                    }
+                    '}' -> if (depth > 0) depth--
+                    ']' -> if (depth == 0) return count
+                }
+            }
+        }
+        return if (startedArray) count else null
+    }
+
+    private suspend fun fetchQuickXtreamCounts(
+        host: String,
+        username: String,
+        password: String,
+        customUserAgent: String = "",
+        timeoutMs: Long = 7_500L
+    ): Triple<Int?, Int?, Int?> = coroutineScope {
+        val base = FirebaseDnsDirectory.canonicalPanelHost(host) ?: return@coroutineScope Triple(null, null, null)
+        val u = URLEncoder.encode(username, "UTF-8")
+        val p = URLEncoder.encode(password, "UTF-8")
+        val ua = customUserAgent.ifBlank { HttpClients.DEFAULT_UA }
+        val client = clientWithTimeout(timeoutMs)
+
+        suspend fun queryActionCount(action: String): Int? = withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "$base/player_api.php?username=$u&password=$p&action=$action"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", ua)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching null
+                    val body = resp.body ?: return@runCatching null
+                    body.charStream().buffered().use { reader ->
+                        countTopLevelJsonObjects(reader)
+                    }
+                }
+            }.getOrNull()
+        }
+
+        val liveDef = async { queryActionCount("get_live_streams") }
+        val vodDef = async { queryActionCount("get_vod_streams") }
+        val seriesDef = async { queryActionCount("get_series") }
+        Triple(liveDef.await(), vodDef.await(), seriesDef.await())
+    }
+
+    /**
      * Single-account Xtream discovery across chosen Firebase panels/hosts.
      * Supports Code, Panel Directory (+ optional DNS filter), and Auto ("Paneli bilmiyorum").
-     * Never stops on first match in multi-host/multi-panel scans so user chooses exact subscription.
+     * Streams matches live via [onMatchFound] and enriches Live/VOD/Series counts via [onMatchUpdated].
      */
     suspend fun discoverSingleXtream(
         panels: List<DirectoryPanel>,
@@ -337,6 +426,8 @@ object FirebaseDnsClient {
         password: String,
         speed: ScanSpeedProfile,
         isPaused: () -> Boolean = { false },
+        onMatchFound: (XtreamDiscoveryMatch) -> Unit = {},
+        onMatchUpdated: (XtreamDiscoveryMatch) -> Unit = {},
         onProgress: (DiscoveryProgress) -> Unit
     ): List<XtreamDiscoveryMatch> = coroutineScope {
         val cleanUser = username.trim()
@@ -393,23 +484,41 @@ object FirebaseDnsClient {
                 sem.withPermit {
                     if (protectedPanels.contains(cand.panel.directoryKey)) return@withPermit
                     currentCoroutineContext().ensureActive()
-                    val outcome = probeXtreamHost(cand.host, cleanUser, cleanPass, speed.timeoutMs)
+                    val outcome = probeXtreamHost(cand.host, cleanUser, cleanPass, speed.timeoutMs, cand.panel.userAgent)
                     if (outcome.state == ProbeState.PROTECTED) {
                         protectedPanels.add(cand.panel.directoryKey)
                     } else if (outcome.state == ProbeState.VALID && outcome.info != null) {
-                        matches.add(
-                            XtreamDiscoveryMatch(
-                                panelName = cand.panel.panelName,
-                                code = cand.panel.code,
-                                server = cand.host,
-                                sources = cand.panel.sources,
-                                status = outcome.info.status,
-                                expDate = outcome.info.expDate,
-                                createdAt = outcome.info.createdAt,
-                                maxConnections = outcome.info.maxConnections,
-                                activeConnections = outcome.info.activeConnections
-                            )
+                        val initial = XtreamDiscoveryMatch(
+                            panelName = cand.panel.panelName,
+                            code = cand.panel.code,
+                            server = cand.host,
+                            sources = cand.panel.sources,
+                            status = outcome.info.status,
+                            expDate = outcome.info.expDate,
+                            createdAt = outcome.info.createdAt,
+                            maxConnections = outcome.info.maxConnections,
+                            activeConnections = outcome.info.activeConnections,
+                            userAgent = cand.panel.userAgent
                         )
+                        matches.add(initial)
+                        onMatchFound(initial)
+
+                        // Fetch Kanal / Film / Dizi counts quickly for this valid account
+                        val (liveC, vodC, seriesC) = runCatching {
+                            fetchQuickXtreamCounts(cand.host, cleanUser, cleanPass, cand.panel.userAgent)
+                        }.getOrDefault(Triple(null, null, null))
+                        val enriched = initial.copy(
+                            liveCount = liveC,
+                            vodCount = vodC,
+                            seriesCount = seriesC
+                        )
+                        synchronized(matches) {
+                            val idx = matches.indexOfFirst {
+                                it.panelName == initial.panelName && it.server.equals(initial.server, ignoreCase = true)
+                            }
+                            if (idx >= 0) matches[idx] = enriched
+                        }
+                        onMatchUpdated(enriched)
                     }
                     val done = tested.incrementAndGet()
                     if (panelRemaining[cand.panel.directoryKey]?.decrementAndGet() == 0) {
@@ -439,6 +548,7 @@ object FirebaseDnsClient {
     /**
      * Single-account STB (MAG) discovery across chosen Firebase panels/hosts for ONE MAC address.
      * Supports Code, Panel Directory (+ optional DNS filter), and Single-MAC Auto discovery.
+     * Streams matches live via [onMatchFound] and enriches Kanal/Film/Dizi counts via [onMatchUpdated].
      */
     suspend fun discoverSingleStb(
         panels: List<DirectoryPanel>,
@@ -446,6 +556,8 @@ object FirebaseDnsClient {
         profile: String = "MAG254",
         speed: ScanSpeedProfile,
         isPaused: () -> Boolean = { false },
+        onMatchFound: (StbDiscoveryMatch) -> Unit = {},
+        onMatchUpdated: (StbDiscoveryMatch) -> Unit = {},
         onProgress: (DiscoveryProgress) -> Unit
     ): List<StbDiscoveryMatch> = coroutineScope {
         val cleanMac = macAddress.trim().uppercase(Locale.US)
@@ -503,10 +615,15 @@ object FirebaseDnsClient {
                     if (protectedPanels.contains(cand.panel.directoryKey)) return@withPermit
                     currentCoroutineContext().ensureActive()
                     runCatching {
-                        StalkerClient.handshake(cand.host, cleanMac, profile)
+                        StalkerClient.handshake(
+                            portalInput = cand.host,
+                            macInput = cleanMac,
+                            preferredProfile = profile,
+                            customUserAgent = cand.panel.userAgent
+                        )
                     }.onSuccess { session ->
-                        matches.add(
-                            StbDiscoveryMatch(
+                        if (!session.accountStatus.equals("Blocked", ignoreCase = true)) {
+                            val initial = StbDiscoveryMatch(
                                 panelName = cand.panel.panelName,
                                 code = cand.panel.code,
                                 portalBase = cand.host,
@@ -515,12 +632,34 @@ object FirebaseDnsClient {
                                 profile = session.profile,
                                 sources = cand.panel.sources,
                                 expDate = session.expDate,
-                                createdAt = session.createdAt
+                                createdAt = session.createdAt,
+                                userAgent = cand.panel.userAgent,
+                                status = session.accountStatus.ifBlank { "Active" },
+                                maxConnections = 1,
+                                activeConnections = 0
                             )
-                        )
+                            matches.add(initial)
+                            onMatchFound(initial)
+
+                            val (liveC, vodC, seriesC) = runCatching {
+                                StalkerClient.fetchQuickCatalogCounts(session, cand.panel.userAgent)
+                            }.getOrDefault(Triple(null, null, null))
+                            val enriched = initial.copy(
+                                liveCount = liveC,
+                                vodCount = vodC,
+                                seriesCount = seriesC
+                            )
+                            synchronized(matches) {
+                                val idx = matches.indexOfFirst {
+                                    it.panelName == initial.panelName && it.portalBase.equals(initial.portalBase, ignoreCase = true)
+                                }
+                                if (idx >= 0) matches[idx] = enriched
+                            }
+                            onMatchUpdated(enriched)
+                        }
                     }.onFailure { err ->
                         val msg = err.message.orEmpty()
-                        if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 429")) {
+                        if (msg.contains("HTTP 429")) {
                             protectedPanels.add(cand.panel.directoryKey)
                         }
                     }
@@ -550,17 +689,36 @@ object FirebaseDnsClient {
     }
 
     /**
-     * Fetches fresh DNS candidates for a bound panel while strictly enforcing panel-name identity lock.
+     * Fetches fresh DNS candidates + optional custom User-Agent for a bound panel
+     * while strictly enforcing panel-name identity lock.
      */
-    private suspend fun fetchFreshBoundHosts(binding: ServerCodeBinding): List<String> = coroutineScope {
+    private suspend fun fetchFreshBoundInfo(binding: ServerCodeBinding): Pair<List<String>, String> = coroutineScope {
         val origins = binding.sources.ifEmpty {
             listOf(PanelOrigin(DirectorySource.SPLAYER, binding.codeSource, binding.panelName, binding.code.takeIf { it.isNotBlank() }))
         }
         val fetched = origins.map { origin ->
-            async { runCatching { resolveHosts(origin.baseUrl, origin.panelName) }.getOrDefault(emptyList()) }
-        }.awaitAll().flatten()
+            async {
+                runCatching {
+                    val cleanBase = FirebaseDnsDirectory.trimBase(origin.baseUrl).ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
+                    val encoded = URLEncoder.encode(origin.panelName.trim(), "UTF-8").replace("+", "%20")
+                    val raw = getJsonText("$cleanBase/Master/Servers/$encoded.json")
+                    val obj = SimpleJson.parse(raw) as? Map<*, *> ?: return@runCatching emptyList<String>() to ""
+                    val hostsRaw = obj["Hosts"] ?: obj["hosts"]
+                    val values: List<String?> = when (hostsRaw) {
+                        is Map<*, *> -> hostsRaw.values.map { it as? String }
+                        is List<*> -> hostsRaw.map { it as? String }
+                        else -> emptyList()
+                    }
+                    val ua = (obj["user_agent"] ?: obj["userAgent"] ?: obj["UserAgent"] ?: obj["ua"])
+                        ?.toString()?.trim().orEmpty().takeUnless { it.equals("null", true) || it.equals("none", true) }.orEmpty()
+                    FirebaseDnsDirectory.validPanelHosts(values) to ua
+                }.getOrDefault(emptyList<String>() to "")
+            }
+        }.awaitAll()
 
-        if (fetched.isNotEmpty()) return@coroutineScope FirebaseDnsDirectory.validPanelHosts(fetched)
+        val allHosts = FirebaseDnsDirectory.validPanelHosts(fetched.flatMap { it.first })
+        val freshUa = fetched.firstOrNull { it.second.isNotBlank() }?.second ?: binding.effectiveUserAgent()
+        if (allHosts.isNotEmpty()) return@coroutineScope allHosts to freshUa
 
         // Fallback: check code, but refuse switching if code now belongs to a different panel name!
         if (binding.code.isNotBlank()) {
@@ -569,14 +727,19 @@ object FirebaseDnsClient {
                 if (FirebaseDnsDirectory.panelNameKey(currentName) != FirebaseDnsDirectory.panelNameKey(binding.panelName)) {
                     throw IOException("Sunucu kodu artık farklı bir panele ($currentName) ait; güvenlik için otomatik geçiş yapılmadı.")
                 }
-                return@coroutineScope runCatching { resolveHosts(binding.codeSource, currentName) }.getOrDefault(emptyList())
+                val hosts = runCatching { resolveHosts(binding.codeSource, currentName) }.getOrDefault(emptyList())
+                return@coroutineScope hosts to freshUa
             }
         }
-        emptyList()
+        emptyList<String>() to freshUa
     }
 
     /**
      * Automatic DNS Self-Heal for Firebase-bound Xtream playlists.
+     * - Demotes the just-failed [currentHost] so dead DNS is not tried first.
+     * - Probes candidates in controlled parallel batches (concurrency = 4) for fast recovery across 100+ hosts.
+     * - Never aborts the entire search on a single mirror's 401/403/429; skips that mirror and continues.
+     * - Applies Firebase panel custom User-Agent when no explicit User-Agent header is configured.
      */
     suspend fun resolveBoundXtreamDns(
         binding: ServerCodeBinding,
@@ -584,38 +747,59 @@ object FirebaseDnsClient {
         username: String,
         password: String,
         customHeaders: Map<String, String> = emptyMap()
-    ): SelfHealXtreamResult {
-        val freshHosts = fetchFreshBoundHosts(binding)
-        val ordered = FirebaseDnsDirectory.orderDnsSelfHealCandidates(binding, freshHosts)
-            .ifEmpty { listOf(currentHost) }
+    ): SelfHealXtreamResult = coroutineScope {
+        val (freshHosts, freshUa) = fetchFreshBoundInfo(binding)
+        val ordered = FirebaseDnsDirectory.orderDnsSelfHealCandidates(
+            binding = binding,
+            freshDirectoryHosts = freshHosts,
+            excludeDeadHost = currentHost
+        ).ifEmpty { listOf(currentHost) }
+
+        val effectiveHeaders = LinkedHashMap(customHeaders)
+        if (freshUa.isNotBlank() && effectiveHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            effectiveHeaders["User-Agent"] = freshUa
+        }
 
         var lastErr: Throwable? = null
-        for (candidate in ordered) {
+        val batchSize = 4
+        for (batch in ordered.chunked(batchSize)) {
             currentCoroutineContext().ensureActive()
-            try {
-                val info = XtreamClient.authenticate(candidate, username, password, customHeaders)
+            val outcomes = batch.map { candidate ->
+                async(Dispatchers.IO) {
+                    try {
+                        val info = XtreamClient.authenticate(candidate, username, password, effectiveHeaders)
+                        Result.success(candidate to info)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                }
+            }.awaitAll()
+
+            val firstSuccess = outcomes.firstNotNullOfOrNull { it.getOrNull() }
+            if (firstSuccess != null) {
+                val (candidate, info) = firstSuccess
                 val updated = binding.copy(
                     preferredServer = candidate,
-                    validatedHosts = (listOf(candidate) + binding.validatedHosts).distinctBy { it.lowercase(Locale.US) }
+                    validatedHosts = (listOf(candidate) + binding.validatedHosts).distinctBy { it.lowercase(Locale.US) },
+                    userAgent = freshUa.ifBlank { binding.userAgent }
                 )
                 val swapped = !FirebaseDnsDirectory.trimBase(candidate)
                     .equals(FirebaseDnsDirectory.trimBase(currentHost), ignoreCase = true)
-                return SelfHealXtreamResult(candidate, info, updated, swapped)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                val msg = t.message.orEmpty()
-                if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 429")) {
-                    throw t
-                }
-                lastErr = t
+                return@coroutineScope SelfHealXtreamResult(candidate, info, updated, swapped)
             }
+            outcomes.forEach { res -> res.exceptionOrNull()?.let { lastErr = it } }
         }
         throw lastErr ?: IOException("Bağlı panelin güncel Firebase DNS adreslerinden hiçbiri yanıt vermedi.")
     }
 
     /**
      * Automatic DNS Self-Heal for Firebase-bound STB (MAG) playlists.
+     * - Demotes failed [currentPortal].
+     * - Probes candidates in parallel batches (concurrency = 3).
+     * - Skips single-mirror 401/403/429 instead of aborting the whole list.
+     * - Verifies real MAG account/categories (not just a bare handshake token).
      */
     suspend fun resolveBoundStbDns(
         binding: ServerCodeBinding,
@@ -623,40 +807,75 @@ object FirebaseDnsClient {
         currentResolvedEndpoint: String,
         mac: String,
         profile: String
-    ): SelfHealStbResult {
-        val freshHosts = fetchFreshBoundHosts(binding)
-        val orderedBases = FirebaseDnsDirectory.orderDnsSelfHealCandidates(binding, freshHosts)
-            .ifEmpty { listOf(currentPortal) }
+    ): SelfHealStbResult = coroutineScope {
+        val (freshHosts, freshUa) = fetchFreshBoundInfo(binding)
+        val orderedBases = FirebaseDnsDirectory.orderDnsSelfHealCandidates(
+            binding = binding,
+            freshDirectoryHosts = freshHosts,
+            excludeDeadHost = currentPortal
+        ).ifEmpty { listOf(currentPortal) }
 
         var lastErr: Throwable? = null
-        for (base in orderedBases) {
+        val batchSize = 3
+        for (batch in orderedBases.chunked(batchSize)) {
             currentCoroutineContext().ensureActive()
-            val mappedEndpoint = if (currentResolvedEndpoint.isNotBlank()) {
-                FirebaseDnsDirectory.magDnsCandidate(base, currentResolvedEndpoint)
-            } else {
-                base
-            }
-            val targets = listOf(mappedEndpoint, base).distinct()
-            for (target in targets) {
-                try {
-                    val session = StalkerClient.handshake(target, mac, profile)
-                    val updated = binding.copy(
-                        preferredServer = base,
-                        validatedHosts = (listOf(base) + binding.validatedHosts).distinctBy { it.lowercase(Locale.US) }
-                    )
-                    val swapped = !FirebaseDnsDirectory.trimBase(base)
-                        .equals(FirebaseDnsDirectory.trimBase(currentPortal), ignoreCase = true)
-                    return SelfHealStbResult(base, session, updated, swapped)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    val msg = t.message.orEmpty()
-                    if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 429")) {
-                        throw t
+            val outcomes = batch.map { base ->
+                async(Dispatchers.IO) {
+                    val mappedEndpoint = if (currentResolvedEndpoint.isNotBlank()) {
+                        FirebaseDnsDirectory.magDnsCandidate(base, currentResolvedEndpoint)
+                    } else {
+                        base
                     }
-                    lastErr = t
+                    val targets = listOf(mappedEndpoint, base).distinct()
+                    var localErr: Throwable? = null
+                    for (target in targets) {
+                        try {
+                            val session = StalkerClient.handshake(
+                                portalInput = target,
+                                macInput = mac,
+                                preferredProfile = profile,
+                                customUserAgent = freshUa
+                            )
+                            if (session.accountStatus.equals("Blocked", ignoreCase = true)) {
+                                localErr = IOException("MAG hesabı bu aynada engelli")
+                                continue
+                            }
+                            // Verify real portal genres/profile beyond bare token handshake
+                            val verify = StalkerClient.verifyAccountRich(
+                                endpoint = session.portalEndpoint,
+                                macInput = mac,
+                                preferredProfile = session.profile,
+                                fetchCategoryPreview = true,
+                                resolveSampleLiveUrl = false,
+                                customUserAgent = freshUa
+                            )
+                            if (verify.status == MagAccountStatus.VALID || verify.status == MagAccountStatus.PROBABLE) {
+                                return@async Result.success(base to session)
+                            }
+                            localErr = IOException("MAG doğrulama başarısız: ${verify.status.label} (${verify.detail})")
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            localErr = t
+                        }
+                    }
+                    Result.failure(localErr ?: IOException("MAG hedef yanıt vermedi"))
                 }
+            }.awaitAll()
+
+            val firstSuccess = outcomes.firstNotNullOfOrNull { it.getOrNull() }
+            if (firstSuccess != null) {
+                val (base, session) = firstSuccess
+                val updated = binding.copy(
+                    preferredServer = base,
+                    validatedHosts = (listOf(base) + binding.validatedHosts).distinctBy { it.lowercase(Locale.US) },
+                    userAgent = freshUa.ifBlank { binding.userAgent }
+                )
+                val swapped = !FirebaseDnsDirectory.trimBase(base)
+                    .equals(FirebaseDnsDirectory.trimBase(currentPortal), ignoreCase = true)
+                return@coroutineScope SelfHealStbResult(base, session, updated, swapped)
             }
+            outcomes.forEach { res -> res.exceptionOrNull()?.let { lastErr = it } }
         }
         throw lastErr ?: IOException("Bağlı MAG panelinin güncel Firebase DNS adreslerinden hiçbiri yanıt vermedi.")
     }

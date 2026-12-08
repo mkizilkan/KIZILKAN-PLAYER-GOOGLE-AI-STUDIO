@@ -328,7 +328,7 @@ class KizilkanCoreUnitTest {
         assertEquals("https://cdn.example.com", dir.canonicalPanelHost("https//CDN.EXAMPLE.COM:443/"))
         assertEquals(null, dir.canonicalPanelHost("removed-sentinel.com"))
         assertEquals(null, dir.canonicalPanelHost("http://user:pass@panel.example.com:8080"))
-        assertEquals(null, dir.canonicalPanelHost("http://panel.example.com/get.php?u=1"))
+        assertEquals("http://panel.example.com", dir.canonicalPanelHost("http://panel.example.com/get.php?u=1"))
         assertEquals(null, dir.canonicalPanelHost("not a host"))
 
         val splayerCodes = """{"0421":"Şampiyon TV","0999":"Sadece Splayer"}"""

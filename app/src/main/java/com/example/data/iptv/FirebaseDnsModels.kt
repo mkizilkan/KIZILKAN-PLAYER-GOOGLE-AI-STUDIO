@@ -52,7 +52,11 @@ data class PanelOrigin(
     val baseUrl: String,
     val panelName: String,
     val realCode: String? = null,
-    val hosts: List<String> = emptyList()
+    val hosts: List<String> = emptyList(),
+    val userAgent: String = "",
+    val isClosed: Boolean = false,
+    val logoUrl: String = "",
+    val announcement: String = ""
 )
 
 data class DirectoryPanel(
@@ -61,7 +65,11 @@ data class DirectoryPanel(
     val code: String = "",
     val codes: List<String> = emptyList(),
     val hosts: List<String> = emptyList(),
-    val sources: List<PanelOrigin> = emptyList()
+    val sources: List<PanelOrigin> = emptyList(),
+    val userAgent: String = "",
+    val isClosed: Boolean = false,
+    val logoUrl: String = "",
+    val announcement: String = ""
 )
 
 data class DnsReachabilityResult(
@@ -81,7 +89,11 @@ data class XtreamDiscoveryMatch(
     val expDate: String,
     val createdAt: String,
     val maxConnections: Int,
-    val activeConnections: Int
+    val activeConnections: Int,
+    val userAgent: String = "",
+    val liveCount: Int? = null,
+    val vodCount: Int? = null,
+    val seriesCount: Int? = null
 )
 
 data class StbDiscoveryMatch(
@@ -93,7 +105,14 @@ data class StbDiscoveryMatch(
     val profile: String,
     val sources: List<PanelOrigin>,
     val expDate: String,
-    val createdAt: String
+    val createdAt: String,
+    val userAgent: String = "",
+    val status: String = "Active",
+    val maxConnections: Int = 1,
+    val activeConnections: Int = 0,
+    val liveCount: Int? = null,
+    val vodCount: Int? = null,
+    val seriesCount: Int? = null
 )
 
 data class DiscoveryProgress(
@@ -108,8 +127,8 @@ data class DiscoveryProgress(
 
 /**
  * Stored in PlaylistEntity.serverCodeSourcesJson (backward-compatible with legacy "[]").
- * Keeps exact panel identity, Firebase RTDB source origins, and validated DNS history for
- * automatic DNS Self-Heal on refresh.
+ * Keeps exact panel identity, Firebase RTDB source origins, panel metadata (custom User-Agent),
+ * and validated DNS history for automatic DNS Self-Heal on refresh.
  */
 data class ServerCodeBinding(
     val panelName: String,
@@ -120,8 +139,15 @@ data class ServerCodeBinding(
     val validatedHosts: List<String> = emptyList(),
     val selectedHosts: List<String> = emptyList(),
     val autoResolve: Boolean = true,
-    val allowDirectoryAlternatives: Boolean = true
+    val allowDirectoryAlternatives: Boolean = true,
+    val userAgent: String = "",
+    val isClosed: Boolean = false,
+    val logoUrl: String = "",
+    val announcement: String = ""
 ) {
+    fun effectiveUserAgent(): String =
+        userAgent.trim().ifBlank { sources.firstOrNull { it.userAgent.isNotBlank() }?.userAgent?.trim().orEmpty() }
+
     fun toJson(): String {
         val sb = StringBuilder(256)
         sb.append("{")
@@ -132,6 +158,10 @@ data class ServerCodeBinding(
         sb.append("\"preferredServer\":").append(SimpleJson.quote(preferredServer)).append(",")
         sb.append("\"autoResolve\":").append(autoResolve).append(",")
         sb.append("\"allowDirectoryAlternatives\":").append(allowDirectoryAlternatives).append(",")
+        if (userAgent.isNotBlank()) sb.append("\"userAgent\":").append(SimpleJson.quote(userAgent)).append(",")
+        if (isClosed) sb.append("\"isClosed\":true,")
+        if (logoUrl.isNotBlank()) sb.append("\"logoUrl\":").append(SimpleJson.quote(logoUrl)).append(",")
+        if (announcement.isNotBlank()) sb.append("\"announcement\":").append(SimpleJson.quote(announcement)).append(",")
         sb.append("\"validatedHosts\":[").append(validatedHosts.joinToString(",") { SimpleJson.quote(it) }).append("],")
         sb.append("\"selectedHosts\":[").append(selectedHosts.joinToString(",") { SimpleJson.quote(it) }).append("],")
         sb.append("\"sources\":[")
@@ -142,6 +172,10 @@ data class ServerCodeBinding(
             sb.append("\"baseUrl\":").append(SimpleJson.quote(origin.baseUrl)).append(",")
             sb.append("\"panelName\":").append(SimpleJson.quote(origin.panelName)).append(",")
             sb.append("\"realCode\":").append(origin.realCode?.let { SimpleJson.quote(it) } ?: "null").append(",")
+            if (origin.userAgent.isNotBlank()) sb.append("\"userAgent\":").append(SimpleJson.quote(origin.userAgent)).append(",")
+            if (origin.isClosed) sb.append("\"isClosed\":true,")
+            if (origin.logoUrl.isNotBlank()) sb.append("\"logoUrl\":").append(SimpleJson.quote(origin.logoUrl)).append(",")
+            if (origin.announcement.isNotBlank()) sb.append("\"announcement\":").append(SimpleJson.quote(origin.announcement)).append(",")
             sb.append("\"hosts\":[").append(origin.hosts.joinToString(",") { SimpleJson.quote(it) }).append("]")
             sb.append("}")
         }
@@ -167,7 +201,11 @@ data class ServerCodeBinding(
                     baseUrl = baseUrl,
                     panelName = pName,
                     realCode = (m["realCode"] as? String)?.takeIf { it.isNotBlank() },
-                    hosts = (m["hosts"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    hosts = (m["hosts"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+                    userAgent = (m["userAgent"] as? String)?.trim().orEmpty(),
+                    isClosed = (m["isClosed"] as? Boolean) ?: false,
+                    logoUrl = (m["logoUrl"] as? String)?.trim().orEmpty(),
+                    announcement = (m["announcement"] as? String)?.trim().orEmpty()
                 )
             } ?: emptyList()
 
@@ -181,7 +219,11 @@ data class ServerCodeBinding(
                 validatedHosts = (obj["validatedHosts"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 selectedHosts = (obj["selectedHosts"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 autoResolve = (obj["autoResolve"] as? Boolean) ?: true,
-                allowDirectoryAlternatives = (obj["allowDirectoryAlternatives"] as? Boolean) ?: true
+                allowDirectoryAlternatives = (obj["allowDirectoryAlternatives"] as? Boolean) ?: true,
+                userAgent = (obj["userAgent"] as? String)?.trim().orEmpty(),
+                isClosed = (obj["isClosed"] as? Boolean) ?: false,
+                logoUrl = (obj["logoUrl"] as? String)?.trim().orEmpty(),
+                announcement = (obj["announcement"] as? String)?.trim().orEmpty()
             )
         }
     }
@@ -196,8 +238,9 @@ object FirebaseDnsDirectory {
     const val MASTERIPTV_SOURCE = "https://masteriptv-61b16-default-rtdb.europe-west1.firebasedatabase.app"
 
     private val trLocale = Locale.forLanguageTag("tr-TR")
-    private val sentinelRegex = Regex("removed|deleted|sentinel|undefined|null", RegexOption.IGNORE_CASE)
-    private val badCharsRegex = Regex("""[\s\\<>"']""")
+    private val sentinelWordRegex = Regex("""\b(?:removed|deleted|sentinel|undefined)\b""", RegexOption.IGNORE_CASE)
+    private val sentinelTokenRegex = Regex("^(?:removed|deleted|sentinel|undefined|null)$", RegexOption.IGNORE_CASE)
+    private val badCharsRegex = Regex("""[\\<>"']""")
     private val labelRegex = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$")
     private val explicitPortRegex = Regex("""^[a-zA-Z]+://(?:\[[^\]]+]|[^/:?#]+):\d+(?:[/?#]|$)""")
 
@@ -206,16 +249,57 @@ object FirebaseDnsDirectory {
     fun panelNameKey(value: String): String =
         Normalizer.normalize(value.trim(), Normalizer.Form.NFC).lowercase(trLocale)
 
+    private fun readCleanMetaString(map: Map<*, *>, vararg keys: String): String {
+        for (k in keys) {
+            val raw = map[k]?.toString()?.trim().orEmpty()
+            if (raw.isNotBlank() && !sentinelTokenRegex.matches(raw) && !raw.equals("none", true)) {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    private fun readMetaBoolean(map: Map<*, *>, vararg keys: String): Boolean {
+        for (k in keys) {
+            val v = map[k] ?: continue
+            when (v) {
+                is Boolean -> return v
+                is Number -> return v.toInt() != 0
+                is String -> {
+                    val s = v.trim().lowercase(Locale.US)
+                    if (s == "true" || s == "1" || s == "yes") return true
+                    if (s == "false" || s == "0" || s == "no") return false
+                }
+            }
+        }
+        return false
+    }
+
     /**
-     * Exact v17.3.0 canonicalPanelHost validation from panelDirectoryModel.ts:
-     * rejects sentinels, credentials, query strings, invalid host labels; normalizes http/https base.
+     * Canonicalizes and validates a Firebase RTDB panel host entry:
+     * - Strips accidental whitespace inside URLs (rescues whitespace-padded DNS entries)
+     * - Strips query strings (?...) & /get.php / /player_api.php suffixes from full links
+     * - Rejects sentinel words (removed/deleted/sentinel/undefined) on word boundaries and
+     *   "null" only as a standalone value or whole domain label, so valid domains containing
+     *   "null" as a substring pass.
      */
     fun canonicalPanelHost(raw: String?): String? {
         if (raw == null) return null
-        var value = raw.trim()
-        if (value.isEmpty() || badCharsRegex.containsMatchIn(value) || sentinelRegex.containsMatchIn(value)) {
+        var value = raw.trim().replace(Regex("\\s+"), "")
+        if (value.isEmpty() || badCharsRegex.containsMatchIn(value) ||
+            sentinelTokenRegex.matches(value) || sentinelWordRegex.containsMatchIn(value)
+        ) {
             return null
         }
+        // Strip query/fragment from full links entered by mistake (e.g. get.php?username=...)
+        val qIdx = value.indexOf('?')
+        if (qIdx >= 0) value = value.substring(0, qIdx)
+        val fIdx = value.indexOf('#')
+        if (fIdx >= 0) value = value.substring(0, fIdx)
+        if (value.isEmpty() || sentinelTokenRegex.matches(value) || sentinelWordRegex.containsMatchIn(value)) {
+            return null
+        }
+
         if (Regex("^https?//", RegexOption.IGNORE_CASE).containsMatchIn(value)) {
             value = value.replaceFirst(Regex("^(https?)//", RegexOption.IGNORE_CASE), "$1://")
         }
@@ -226,21 +310,28 @@ object FirebaseDnsDirectory {
             val uri = URI(value)
             val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
             if (scheme != "http" && scheme != "https") return null
-            if (!uri.userInfo.isNullOrEmpty() || !uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) {
-                return null
-            }
+            if (!uri.userInfo.isNullOrEmpty()) return null
             val host = uri.host ?: return null
+            if (sentinelTokenRegex.matches(host) || sentinelWordRegex.containsMatchIn(host)) return null
             val isIpv6 = host.startsWith("[") && host.endsWith("]")
             if (!isIpv6) {
                 if (!host.contains(".")) return null
-                if (host.split(".").any { !labelRegex.matches(it) }) return null
+                val labels = host.split(".")
+                if (labels.any { !labelRegex.matches(it) || sentinelTokenRegex.matches(it) }) return null
             }
             val portPart = if (uri.port > 0 && !((scheme == "http" && uri.port == 80) || (scheme == "https" && uri.port == 443))) {
                 ":${uri.port}"
             } else {
                 ""
             }
-            val cleanPath = (uri.rawPath ?: "").trimEnd('/')
+            var cleanPath = (uri.rawPath ?: "").trimEnd('/')
+            if (cleanPath.endsWith("/get.php", ignoreCase = true) ||
+                cleanPath.endsWith("/player_api.php", ignoreCase = true) ||
+                cleanPath.endsWith("/xmltv.php", ignoreCase = true)
+            ) {
+                cleanPath = cleanPath.substringBeforeLast('/')
+            }
+            if (cleanPath.split('/').any { sentinelTokenRegex.matches(it) }) return null
             "$scheme://${host.lowercase(Locale.US)}$portPart$cleanPath"
         }.getOrNull()
     }
@@ -251,7 +342,7 @@ object FirebaseDnsDirectory {
     /**
      * Parses Firebase RTDB REST JSON responses:
      * - codesJson: `{ "0001": "Panel Adı", ... }` (empty `{}` for MasterIPTV)
-     * - serversJson: `{ "Panel Adı": { "Hosts": { "h1": "http://dns1:8080", ... } }, ... }`
+     * - serversJson: `{ "Panel Adı": { "Hosts": {...}, "user_agent": "...", "isClosed": false, ... }, ... }`
      */
     fun parseRtdbDirectoryJson(
         baseUrl: String,
@@ -292,6 +383,10 @@ object FirebaseDnsDirectory {
             }
             val hosts = validPanelHosts(rawValues)
             if (hosts.isEmpty()) continue
+            val userAgent = readCleanMetaString(recMap, "user_agent", "userAgent", "UserAgent", "User-Agent", "ua")
+            val isClosed = readMetaBoolean(recMap, "isClosed", "is_closed", "closed")
+            val logoUrl = readCleanMetaString(recMap, "logo", "Logo", "logoUrl", "icon")
+            val announcement = readCleanMetaString(recMap, "announcement", "Announcement", "notice", "message")
             val realCodes = codesByPanel[panelName]?.distinct().orEmpty()
             val origins = (realCodes.ifEmpty { listOf(null) }).map { rc ->
                 PanelOrigin(
@@ -299,7 +394,11 @@ object FirebaseDnsDirectory {
                     baseUrl = cleanBase,
                     panelName = panelName,
                     realCode = rc,
-                    hosts = hosts
+                    hosts = hosts,
+                    userAgent = userAgent,
+                    isClosed = isClosed,
+                    logoUrl = logoUrl,
+                    announcement = announcement
                 )
             }
             out.add(
@@ -309,7 +408,11 @@ object FirebaseDnsDirectory {
                     code = realCodes.firstOrNull().orEmpty(),
                     codes = realCodes,
                     hosts = hosts,
-                    sources = origins
+                    sources = origins,
+                    userAgent = userAgent,
+                    isClosed = isClosed,
+                    logoUrl = logoUrl,
+                    announcement = announcement
                 )
             )
         }
@@ -334,7 +437,11 @@ object FirebaseDnsDirectory {
                 code = codes.firstOrNull().orEmpty(),
                 codes = codes,
                 hosts = hosts,
-                sources = prev?.sources.orEmpty() + item.sources
+                sources = prev?.sources.orEmpty() + item.sources,
+                userAgent = prev?.userAgent?.ifBlank { item.userAgent } ?: item.userAgent,
+                isClosed = if (prev != null) (prev.isClosed && item.isClosed) else item.isClosed,
+                logoUrl = prev?.logoUrl?.ifBlank { item.logoUrl } ?: item.logoUrl,
+                announcement = prev?.announcement?.ifBlank { item.announcement } ?: item.announcement
             )
         }
         return merged.values.sortedBy { panelNameKey(it.panelName) }
@@ -383,14 +490,17 @@ object FirebaseDnsDirectory {
     }
 
     /**
-     * Exact v14.1.0 DNS Self-Heal candidate ordering:
+     * DNS Self-Heal candidate ordering:
      * - If preferredServer is STILL in fresh Firebase directory -> try preferred first, then other fresh hosts.
      * - If preferredServer was REMOVED from Firebase -> try fresh Firebase hosts FIRST, old hosts only as fallback.
+     * - If [excludeDeadHost] is supplied (the host that just failed), demote it to the end so dead DNS
+     *   is never re-tried first during failover.
      * - Respects allowDirectoryAlternatives == false by constraining to selectedHosts.
      */
     fun orderDnsSelfHealCandidates(
         binding: ServerCodeBinding,
-        freshDirectoryHosts: List<String>
+        freshDirectoryHosts: List<String>,
+        excludeDeadHost: String = ""
     ): List<String> {
         val preferred = canonicalPanelHost(binding.preferredServer) ?: trimBase(binding.preferredServer).takeIf { it.isNotBlank() }
         val validated = binding.validatedHosts.mapNotNull { canonicalPanelHost(it) ?: trimBase(it).takeIf { s -> s.isNotBlank() } }
@@ -415,11 +525,16 @@ object FirebaseDnsDirectory {
         }
 
         val combined = (currentOrdered + legacyFallbacks).distinctBy { it.lowercase(Locale.US) }
-        return if (allowed != null) {
+        val filtered = if (allowed != null) {
             combined.filter { allowed.contains(it.lowercase(Locale.US)) }
         } else {
             combined
         }
+        val deadNorm = (canonicalPanelHost(excludeDeadHost) ?: trimBase(excludeDeadHost)).lowercase(Locale.US)
+        if (deadNorm.isBlank() || filtered.size <= 1) return filtered
+        val others = filtered.filterNot { it.lowercase(Locale.US) == deadNorm }
+        val deadItems = filtered.filter { it.lowercase(Locale.US) == deadNorm }
+        return others + deadItems
     }
 
     /**

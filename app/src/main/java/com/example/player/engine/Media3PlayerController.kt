@@ -3,8 +3,10 @@ package com.example.player.engine
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -21,6 +23,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.net.HttpClients
 import com.example.data.prefs.BufferProfile
 import com.example.player.TrackOption
+import com.example.service.BackgroundPlaybackBridge
 
 interface Media3Callbacks {
     fun onFirstFrame(latencyMs: Long)
@@ -152,6 +155,7 @@ class Media3PlayerController(
         })
 
         exoPlayer = player
+        BackgroundPlaybackBridge.activePlayer = player
         return player
     }
 
@@ -161,7 +165,8 @@ class Media3PlayerController(
         profile: BufferProfile,
         resumePositionMs: Long = 0L,
         localUri: Uri? = null,
-        externalSubtitleUri: Uri? = null
+        externalSubtitleUri: Uri? = null,
+        mediaTitle: String = ""
     ) {
         val player = getOrCreatePlayer(profile)
         // Single upstream connection guarantee: stop prior media immediately
@@ -180,8 +185,16 @@ class Media3PlayerController(
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
-        val uri = localUri ?: Uri.parse(url)
+        val uri = localUri ?: url.toUri()
         val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (mediaTitle.isNotBlank()) {
+            itemBuilder.setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(mediaTitle)
+                    .setDisplayTitle(mediaTitle)
+                    .build()
+            )
+        }
         if (externalSubtitleUri != null) {
             val mime = guessSubtitleMimeType(externalSubtitleUri.toString())
             val subConfig = MediaItem.SubtitleConfiguration.Builder(externalSubtitleUri)
@@ -261,6 +274,9 @@ class Media3PlayerController(
 
     fun release() {
         hardStop()
+        if (BackgroundPlaybackBridge.activePlayer === exoPlayer) {
+            BackgroundPlaybackBridge.activePlayer = null
+        }
         exoPlayer?.release()
         exoPlayer = null
     }

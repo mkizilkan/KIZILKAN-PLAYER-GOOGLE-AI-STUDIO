@@ -1,9 +1,12 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.example.data.backup.BackupCryptoManager
 import com.example.data.backup.BackupSelection
 import com.example.data.backup.DriveBackupFile
@@ -27,12 +30,18 @@ import com.example.data.db.SearchNormalizer
 import com.example.data.db.WatchStatEntity
 import com.example.data.diagnostics.FlightRecorder
 import com.example.data.downloads.DownloadManager
+import com.example.data.iptv.SimpleJson
 import com.example.data.iptv.StalkerClient
+import com.example.data.iptv.StalkerSession
 import com.example.data.transfer.LanNsdDiscovery
 import com.example.data.transfer.PlaylistTransferBundle
 import com.example.data.transfer.PlaylistTransferCrypto
 import com.example.data.transfer.PlaylistTransferItem
+import com.example.service.KeepAlive
 import com.example.ui.screens.MultiViewSlotData
+import com.example.ui.screens.PlaylistLocalMeta
+import com.example.ui.screens.PlaylistSortMode
+import com.example.ui.screens.PlaylistSorting
 import com.example.ui.tv.TvFocusMemoryStore
 import com.example.data.iptv.AccountMergeManager
 import com.example.data.iptv.CatalogRepository
@@ -83,6 +92,7 @@ import com.example.player.ExternalPlayerLauncher
 import com.example.player.PlaybackCoordinator
 import com.example.player.PlaybackRequest
 import com.example.util.ShortcutHelper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -91,12 +101,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class AppSection(val key: String, val label: String) {
     LIVE("live", "Canlı TV"),
@@ -113,6 +125,14 @@ data class LocalMediaEntry(
     val uri: Uri,
     val name: String,
     val mimeType: String
+)
+
+data class PendingDuplicateAdd(
+    val existingPlaylist: PlaylistEntity,
+    val newHost: String,
+    val source: String,
+    val onAppendBackupDns: () -> Unit,
+    val onAddSeparately: () -> Unit
 )
 
 data class CatalogUiState(
@@ -156,7 +176,9 @@ data class CatalogUiState(
     val isFirebaseDiscovering: Boolean = false,
     val firebaseDiscoveryProgress: DiscoveryProgress? = null,
     val firebaseXtreamMatches: List<XtreamDiscoveryMatch> = emptyList(),
-    val firebaseStbMatches: List<StbDiscoveryMatch> = emptyList()
+    val firebaseStbMatches: List<StbDiscoveryMatch> = emptyList(),
+    val pendingDuplicateAdd: PendingDuplicateAdd? = null,
+    val dbMigrationError: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -185,6 +207,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val playlists: StateFlow<List<PlaylistEntity>> = db.playlistDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * Single source of truth for saved-playlist ordering across every screen (L4/L6).
+     */
+    val sortedPlaylists: StateFlow<List<PlaylistEntity>> = combine(playlists, settings) { list, st ->
+        PlaylistSorting.sortPlaylists(
+            playlists = list,
+            mode = PlaylistSortMode.fromKey(st.playlistSortMode),
+            pinnedFirst = st.playlistPinnedFirst,
+            pinnedIds = st.playlistPinnedIds,
+            localMeta = PlaylistSorting.decodeLocalMeta(st.playlistLocalMetaJson)
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val downloads: StateFlow<List<DownloadEntity>> = downloadManager.downloadsFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
@@ -248,7 +283,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isPlayerOpen: StateFlow<Boolean> = _isPlayerOpen.asStateFlow()
 
     private var driveAccessToken: String = ""
-    private var importJob: Job? = null
+    private val activeImportJobs = ConcurrentHashMap<String, Job>()
+    private val stalkerEnrichJobs = ConcurrentHashMap<String, Job>()
     private var linkTestJob: Job? = null
     private var bulkMagJob: Job? = null
     private var bulkXtreamJob: Job? = null
@@ -258,12 +294,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var currentLiveRequest: PlaybackRequest? = null
     private var playbackStartedAtMs: Long = 0L
     private var playbackActiveCategory: String = ""
+    private var localMediaHydrated = false
+    private var orderBootstrapChecked = false
 
     init {
+        KeepAlive.onTimeoutHook = { fgsType ->
+            flightRecorder.log("service", "KEEPALIVE_TIMEOUT", "Android 15 FGS zaman aşımı (type=$fgsType)", "WARN")
+        }
         ensureDefaultProfile()
         observeInitialSelection()
+        hydrateLocalMediaFromPrefs()
+        bootstrapPlaylistOrderOnce()
         viewModelScope.launch {
             settings.collect { st ->
+                playbackCoordinator.setBackgroundPlaybackEnabled(st.backgroundPlaybackEnabled)
                 if (st.tvLastFocusKey.isNotBlank()) {
                     tvFocusMemory.seed(TvFocusMemoryStore.SCOPE_TV_CHANNELS, st.tvLastFocusKey)
                 }
@@ -273,9 +317,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun ensureDefaultProfile() {
         viewModelScope.launch(Dispatchers.IO) {
-            val all = db.profileDao().getAll()
-            if (all.isEmpty()) {
-                db.profileDao().upsert(ProfileEntity(id = "default", name = "Ana Profil"))
+            try {
+                val all = db.profileDao().getAll()
+                if (all.isEmpty()) {
+                    db.profileDao().upsert(ProfileEntity(id = "default", name = "Ana Profil"))
+                }
+            } catch (ise: IllegalStateException) {
+                // H3: Surface Room migration error gracefully without deleting user data
+                _catalogState.update {
+                    it.copy(dbMigrationError = ise.message ?: "Veritabanı sürüm uyumsuzluğu algılandı.")
+                }
+            }
+        }
+    }
+
+    private fun hydrateLocalMediaFromPrefs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (localMediaHydrated) return@launch
+            localMediaHydrated = true
+            val st = prefs.settingsFlow.first()
+            val stored = decodeLocalMediaEntries(st.localMediaJson)
+            if (stored.isEmpty()) return@launch
+            val resolver = getApplication<Application>().contentResolver
+            val grantedUris = runCatching {
+                resolver.persistedUriPermissions
+                    .filter { it.isReadPermission }
+                    .map { it.uri.toString() }
+                    .toSet()
+            }.getOrDefault(emptySet())
+
+            val valid = mutableListOf<LocalMediaEntry>()
+            val dropped = mutableListOf<LocalMediaEntry>()
+            for (entry in stored) {
+                val uriStr = entry.uri.toString()
+                val ok = when {
+                    entry.uri.scheme.equals("content", ignoreCase = true) -> grantedUris.contains(uriStr)
+                    entry.uri.scheme.equals("file", ignoreCase = true) -> entry.uri.path?.let { java.io.File(it).exists() } == true
+                    else -> true
+                }
+                if (ok) valid.add(entry) else dropped.add(entry)
+            }
+            _catalogState.update { it.copy(localFiles = valid) }
+            if (dropped.isNotEmpty()) {
+                flightRecorder.log(
+                    category = "local_media",
+                    eventName = "LOCAL_MEDIA_PERMISSION_LOST",
+                    message = "${dropped.size} yerel medya kaydının okuma izni kaldırılmış",
+                    severity = "WARN"
+                )
+                prefs.update { it.copy(localMediaJson = encodeLocalMediaEntries(valid)) }
+            }
+        }
+    }
+
+    private fun bootstrapPlaylistOrderOnce() {
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(playlists, settings) { list, st -> list to st }.collect { (list, st) ->
+                if (orderBootstrapChecked || st.playlistOrderMigratedV1) {
+                    orderBootstrapChecked = true
+                    return@collect
+                }
+                if (list.isEmpty()) return@collect
+                orderBootstrapChecked = true
+                val allZeroOrDup = list.size > 1 && list.map { it.sortOrder }.distinct().size < list.size
+                if (allZeroOrDup) {
+                    list.forEachIndexed { idx, pl ->
+                        db.playlistDao().updateSortOrder(pl.id, idx)
+                    }
+                    flightRecorder.log(
+                        category = "playlists",
+                        eventName = "PLAYLIST_ORDER_BOOTSTRAP",
+                        message = "${list.size} liste için başlangıç sıra numaraları atandı (0..${list.size - 1})"
+                    )
+                }
+                prefs.update { it.copy(playlistOrderMigratedV1 = true) }
             }
         }
     }
@@ -284,7 +399,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun observeInitialSelection() {
         viewModelScope.launch {
-            combine(playlists, settings) { list, st -> list to st }.collect { (list, st) ->
+            combine(sortedPlaylists, settings) { list, st -> list to st }.collect { (list, st) ->
                 val curActive = _catalogState.value.activePlaylistId
                 val resolvedId = when {
                     curActive.isNotBlank() && list.any { it.id == curActive } -> curActive
@@ -324,9 +439,129 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectPlaylist(playlistId: String) {
         _catalogState.update { it.copy(activePlaylistId = playlistId, selectedCategory = "") }
         viewModelScope.launch {
-            prefs.update { it.copy(activePlaylistId = playlistId) }
+            val now = System.currentTimeMillis()
+            prefs.update { st ->
+                val meta = PlaylistSorting.decodeLocalMeta(st.playlistLocalMetaJson).toMutableMap()
+                val prev = meta[playlistId] ?: PlaylistLocalMeta(addedAt = now, lastUsedAt = now)
+                meta[playlistId] = prev.copy(lastUsedAt = now)
+                st.copy(
+                    activePlaylistId = playlistId,
+                    playlistLocalMetaJson = PlaylistSorting.encodeLocalMeta(meta)
+                )
+            }
         }
         loadCategoriesAndItems(playlistId, _catalogState.value.selectedSection, "")
+    }
+
+    private fun recordPlaylistAddedAt(playlistId: String) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            prefs.update { st ->
+                val meta = PlaylistSorting.decodeLocalMeta(st.playlistLocalMetaJson).toMutableMap()
+                if (!meta.containsKey(playlistId)) {
+                    meta[playlistId] = PlaylistLocalMeta(addedAt = now, lastUsedAt = now)
+                }
+                st.copy(playlistLocalMetaJson = PlaylistSorting.encodeLocalMeta(meta))
+            }
+        }
+    }
+
+    // --- Saved Playlists Sorting, Pinning, and Manual Reordering (L4, L6, L7) ---
+
+    fun setPlaylistSortMode(mode: PlaylistSortMode) {
+        viewModelScope.launch {
+            val pinnedFirst = settings.value.playlistPinnedFirst
+            prefs.update { it.copy(playlistSortMode = mode.key) }
+            flightRecorder.log(
+                "playlists",
+                "PLAYLIST_SORT_CHANGED",
+                "Liste sıralaması değiştirildi (${mode.label})",
+                details = mapOf("mode" to mode.key, "pinnedFirst" to pinnedFirst)
+            )
+        }
+    }
+
+    fun setPlaylistPinnedFirst(enabled: Boolean) {
+        viewModelScope.launch {
+            val modeKey = settings.value.playlistSortMode
+            prefs.update { it.copy(playlistPinnedFirst = enabled) }
+            flightRecorder.log(
+                "playlists",
+                "PLAYLIST_SORT_CHANGED",
+                "Sabitlenenler üstte ayarı: $enabled",
+                details = mapOf("mode" to modeKey, "pinnedFirst" to enabled)
+            )
+        }
+    }
+
+    fun togglePlaylistPinned(playlistId: String) {
+        viewModelScope.launch {
+            var nowPinned = false
+            prefs.update { st ->
+                val next = st.playlistPinnedIds.toMutableSet()
+                nowPinned = if (next.contains(playlistId)) {
+                    next.remove(playlistId); false
+                } else {
+                    next.add(playlistId); true
+                }
+                st.copy(playlistPinnedIds = next)
+            }
+            flightRecorder.log(
+                "playlists",
+                "PLAYLIST_PIN_TOGGLED",
+                if (nowPinned) "Liste sabitlendi" else "Liste sabitlemesi kaldırıldı",
+                details = mapOf("pinned" to nowPinned)
+            )
+        }
+    }
+
+    fun saveManualPlaylistOrder(orderedIds: List<String>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.withTransaction {
+                orderedIds.forEachIndexed { idx, id ->
+                    db.playlistDao().updateSortOrder(id, idx)
+                }
+            }
+            prefs.update { it.copy(playlistSortMode = PlaylistSortMode.MANUAL.key) }
+            flightRecorder.log(
+                "playlists",
+                "PLAYLIST_ORDER_SAVED",
+                "Özel liste sırası kaydedildi (${orderedIds.size} liste)",
+                details = mapOf("count" to orderedIds.size)
+            )
+        }
+    }
+
+    fun movePlaylist(playlistId: String, delta: Int) {
+        val current = sortedPlaylists.value
+        val idx = current.indexOfFirst { it.id == playlistId }
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, current.lastIndex)
+        if (target == idx) return
+        val ids = current.map { it.id }.toMutableList()
+        val moved = ids.removeAt(idx)
+        ids.add(target, moved)
+        saveManualPlaylistOrder(ids)
+    }
+
+    fun movePlaylistToTop(playlistId: String) {
+        val current = sortedPlaylists.value
+        val idx = current.indexOfFirst { it.id == playlistId }
+        if (idx <= 0) return
+        val ids = current.map { it.id }.toMutableList()
+        val moved = ids.removeAt(idx)
+        ids.add(0, moved)
+        saveManualPlaylistOrder(ids)
+    }
+
+    fun movePlaylistToBottom(playlistId: String) {
+        val current = sortedPlaylists.value
+        val idx = current.indexOfFirst { it.id == playlistId }
+        if (idx < 0 || idx >= current.lastIndex) return
+        val ids = current.map { it.id }.toMutableList()
+        val moved = ids.removeAt(idx)
+        ids.add(moved)
+        saveManualPlaylistOrder(ids)
     }
 
     fun selectCategory(categoryName: String) {
@@ -765,7 +1000,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _catalogState.update { it.copy(detailItem = null, seriesDetail = null, vodDetail = null) }
     }
 
-    // --- Playlist Import / Refresh / Delete ---
+    // --- Playlist Import / Refresh / Delete (Isolated per-job concurrency + KeepAlive H5a) ---
+
+    private fun launchTrackedImport(
+        jobKey: String,
+        keepAliveLabel: String,
+        block: suspend CoroutineScope.() -> Unit
+    ) {
+        // Only cancel a prior job for the exact same playlist/target key — never kill unrelated imports or MAG enrichment!
+        activeImportJobs[jobKey]?.cancel()
+        val job = viewModelScope.launch {
+            KeepAlive.acquire(getApplication(), keepAliveLabel)
+            _catalogState.update { it.copy(isImporting = true) }
+            try {
+                block()
+            } finally {
+                KeepAlive.release(getApplication())
+                activeImportJobs.remove(jobKey)
+                if (activeImportJobs.isEmpty()) {
+                    _catalogState.update { it.copy(isImporting = false, importProgress = null) }
+                }
+            }
+        }
+        activeImportJobs[jobKey] = job
+    }
+
+    private fun launchStalkerEnrichment(playlistId: String, session: StalkerSession) {
+        stalkerEnrichJobs[playlistId]?.cancel()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            KeepAlive.acquire(getApplication(), "MAG film/dizi kataloğu yükleniyor…")
+            try {
+                catalogRepo.enrichStalkerVodAndSeries(playlistId, session)
+            } finally {
+                KeepAlive.release(getApplication())
+                stalkerEnrichJobs.remove(playlistId)
+            }
+        }
+        stalkerEnrichJobs[playlistId] = job
+    }
+
+    fun confirmPendingDuplicateAppendDns() {
+        val pending = _catalogState.value.pendingDuplicateAdd ?: return
+        _catalogState.update { it.copy(pendingDuplicateAdd = null) }
+        pending.onAppendBackupDns()
+    }
+
+    fun confirmPendingDuplicateAddSeparately() {
+        val pending = _catalogState.value.pendingDuplicateAdd ?: return
+        _catalogState.update { it.copy(pendingDuplicateAdd = null) }
+        pending.onAddSeparately()
+    }
+
+    fun dismissPendingDuplicateAdd() {
+        _catalogState.update { it.copy(pendingDuplicateAdd = null) }
+    }
 
     fun addOrRefreshXtream(
         existingId: String? = null,
@@ -776,11 +1064,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         backupHosts: List<String>,
         customHeaders: Map<String, String>,
         epgUrl: String,
+        bypassDuplicateCheck: Boolean = false,
         onComplete: () -> Unit = {}
     ) {
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Bağlanılıyor…", 0, 1, 0)) }
+        if (existingId == null && !bypassDuplicateCheck) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val dup = mergeManager.findDuplicateCandidateForAdd("xtream", host, username, password, "")
+                if (dup != null) {
+                    _catalogState.update {
+                        it.copy(
+                            pendingDuplicateAdd = PendingDuplicateAdd(
+                                existingPlaylist = dup,
+                                newHost = host,
+                                source = "xtream",
+                                onAppendBackupDns = {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        val updated = mergeManager.appendBackupDnsToExisting(dup.id, host)
+                                        if (updated != null) {
+                                            selectPlaylist(updated.id)
+                                            showToast("Yedek DNS mevcut hesaba (${updated.name}) eklendi.")
+                                            launch(Dispatchers.Main) { onComplete() }
+                                        }
+                                    }
+                                },
+                                onAddSeparately = {
+                                    addOrRefreshXtream(null, name, host, username, password, backupHosts, customHeaders, epgUrl, bypassDuplicateCheck = true, onComplete = onComplete)
+                                }
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                launch(Dispatchers.Main) {
+                    addOrRefreshXtream(null, name, host, username, password, backupHosts, customHeaders, epgUrl, bypassDuplicateCheck = true, onComplete = onComplete)
+                }
+            }
+            return
+        }
+
+        val key = existingId ?: "xtream_${UUID.randomUUID().toString().take(8)}"
+        launchTrackedImport(key, "Xtream listesi yükleniyor: ${name.ifBlank { host }}") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("Bağlanılıyor…", 0, 1, 0)) }
             runCatching {
                 val pl = catalogRepo.addOrRefreshXtream(
                     existingId = existingId,
@@ -793,13 +1117,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     epgUrl = epgUrl,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
+                if (existingId == null) recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 showToast("${pl.name}: ${pl.liveCount} canlı, ${pl.vodCount} film, ${pl.seriesCount} dizi yüklendi")
                 onComplete()
             }.onFailure { t ->
                 showToast("Xtream hatası: ${t.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
@@ -812,9 +1136,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         epgUrl: String,
         onComplete: () -> Unit = {}
     ) {
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("M3U bağlanıyor…", 0, 2, 0)) }
+        val key = existingId ?: "m3u_${UUID.randomUUID().toString().take(8)}"
+        launchTrackedImport(key, "M3U listesi indiriliyor: ${name.ifBlank { "M3U" }}") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("M3U bağlanıyor…", 0, 2, 0)) }
             runCatching {
                 val pl = catalogRepo.addOrRefreshM3uUrl(
                     existingId = existingId,
@@ -825,31 +1149,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     epgUrl = epgUrl,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
+                if (existingId == null) recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 showToast("${pl.name}: ${pl.liveCount + pl.vodCount + pl.seriesCount} öğe yüklendi")
                 onComplete()
             }.onFailure { t ->
                 showToast("M3U hatası: ${t.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
     fun importM3uSafFile(name: String, uri: Uri, onComplete: () -> Unit = {}) {
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Dosya okunuyor…", 0, 5, 0)) }
+        val key = "m3u_file_${UUID.randomUUID().toString().take(8)}"
+        launchTrackedImport(key, "Yerel M3U dosyası okunuyor…") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("Dosya okunuyor…", 0, 5, 0)) }
             runCatching {
                 val pl = catalogRepo.importM3uFile(name, uri) { p ->
                     _catalogState.update { it.copy(importProgress = p) }
                 }
+                recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 showToast("${pl.name} dosyası eklendi (${pl.liveCount + pl.vodCount + pl.seriesCount} öğe)")
                 onComplete()
             }.onFailure { t ->
                 showToast("Dosya okunamadı: ${t.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
@@ -861,11 +1185,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profile: String,
         backupPortals: List<String>,
         discoveryScope: MagDiscoveryScope = MagDiscoveryScope.FALLBACK,
+        bypassDuplicateCheck: Boolean = false,
         onComplete: () -> Unit = {}
     ) {
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("MAG Portal keşfi başlatılıyor…", 0, 3, 0)) }
+        if (existingId == null && !bypassDuplicateCheck) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val dup = mergeManager.findDuplicateCandidateForAdd("stalker", portal, "", "", mac)
+                if (dup != null) {
+                    _catalogState.update {
+                        it.copy(
+                            pendingDuplicateAdd = PendingDuplicateAdd(
+                                existingPlaylist = dup,
+                                newHost = portal,
+                                source = "stalker",
+                                onAppendBackupDns = {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        val updated = mergeManager.appendBackupDnsToExisting(dup.id, portal)
+                                        if (updated != null) {
+                                            selectPlaylist(updated.id)
+                                            showToast("Yedek portal mevcut MAG hesabına (${updated.name}) eklendi.")
+                                            launch(Dispatchers.Main) { onComplete() }
+                                        }
+                                    }
+                                },
+                                onAddSeparately = {
+                                    addOrRefreshStalker(null, name, portal, mac, profile, backupPortals, discoveryScope, bypassDuplicateCheck = true, onComplete = onComplete)
+                                }
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                launch(Dispatchers.Main) {
+                    addOrRefreshStalker(null, name, portal, mac, profile, backupPortals, discoveryScope, bypassDuplicateCheck = true, onComplete = onComplete)
+                }
+            }
+            return
+        }
+
+        val key = existingId ?: "mag_${UUID.randomUUID().toString().take(8)}"
+        launchTrackedImport(key, "MAG Portal yükleniyor: ${name.ifBlank { mac }}") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("MAG Portal keşfi başlatılıyor…", 0, 3, 0)) }
             runCatching {
                 val (pl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
                     existingId = existingId,
@@ -877,19 +1237,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     discoveryScope = discoveryScope,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
+                if (existingId == null) recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 showToast("${pl.name}: ${pl.liveCount} canlı kanal hazır! Film/Dizi arka planda yükleniyor…")
                 onComplete()
-                launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(pl.id, session) }
+                launchStalkerEnrichment(pl.id, session)
             }.onFailure { t ->
                 showToast("MAG Portal hatası: ${t.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
     fun cancelActiveImport() {
-        importJob?.cancel()
+        activeImportJobs.values.forEach { it.cancel() }
+        activeImportJobs.clear()
         _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         showToast("İçe aktarma iptal edildi; mevcut katalog korundu.")
     }
@@ -903,9 +1264,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val backups = HttpClients.parseStringList(pl.backupHostsJson)
         val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
         when (pl.source) {
-            "xtream" -> addOrRefreshXtream(pl.id, pl.name, pl.url, pl.username, pl.password, backups, headers, pl.epgUrl)
+            "xtream" -> addOrRefreshXtream(pl.id, pl.name, pl.url, pl.username, pl.password, backups, headers, pl.epgUrl, bypassDuplicateCheck = true)
             "m3u_url" -> addOrRefreshM3uUrl(pl.id, pl.name, pl.url, backups, headers, pl.epgUrl)
-            "stalker" -> addOrRefreshStalker(pl.id, pl.name, pl.stalkerPortal, pl.stalkerMac, pl.stalkerProfile, backups)
+            "stalker" -> addOrRefreshStalker(pl.id, pl.name, pl.stalkerPortal, pl.stalkerMac, pl.stalkerProfile, backups, bypassDuplicateCheck = true)
             else -> showToast("Yerel dosya listeleri yeniden seçilerek güncellenir.")
         }
     }
@@ -922,8 +1283,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deletePlaylist(playlistId: String) {
+        stalkerEnrichJobs.remove(playlistId)?.cancel()
         viewModelScope.launch {
             catalogRepo.deletePlaylist(playlistId)
+            prefs.update { st ->
+                val meta = PlaylistSorting.decodeLocalMeta(st.playlistLocalMetaJson).toMutableMap()
+                meta.remove(playlistId)
+                st.copy(
+                    playlistPinnedIds = st.playlistPinnedIds - playlistId,
+                    playlistLocalMetaJson = PlaylistSorting.encodeLocalMeta(meta)
+                )
+            }
             showToast("Liste silindi")
         }
     }
@@ -1178,10 +1548,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshEpg() {
         val pl = playlists.value.firstOrNull { it.id == _catalogState.value.activePlaylistId } ?: return
         viewModelScope.launch {
-            showToast("EPG rehberi indiriliyor…")
-            val count = runCatching { catalogRepo.epgRepository.refreshXmltv(pl) }.getOrDefault(0)
-            showToast(if (count > 0) "EPG güncellendi ($count program)" else "EPG kaynağı bulunamadı veya boş")
-            loadCategoriesAndItems(pl.id, _catalogState.value.selectedSection, _catalogState.value.selectedCategory)
+            KeepAlive.acquire(getApplication(), "EPG rehberi güncelleniyor…")
+            try {
+                showToast("EPG rehberi indiriliyor…")
+                val count = runCatching { catalogRepo.epgRepository.refreshXmltv(pl) }.getOrDefault(0)
+                showToast(if (count > 0) "EPG güncellendi ($count program)" else "EPG kaynağı bulunamadı veya boş")
+                loadCategoriesAndItems(pl.id, _catalogState.value.selectedSection, _catalogState.value.selectedCategory)
+            } finally {
+                KeepAlive.release(getApplication())
+            }
         }
     }
 
@@ -1194,12 +1569,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Local SAF Media ---
+    // --- Local SAF Media (Persisted via DataStore + SAF permission cleanup H7) ---
 
     fun addLocalMediaEntry(uri: Uri, name: String, mimeType: String) {
         val entry = LocalMediaEntry(uri, name, mimeType)
+        var nextList: List<LocalMediaEntry> = emptyList()
         _catalogState.update { st ->
-            st.copy(localFiles = (listOf(entry) + st.localFiles).distinctBy { it.uri })
+            nextList = (listOf(entry) + st.localFiles).distinctBy { it.uri }
+            st.copy(localFiles = nextList)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.update { it.copy(localMediaJson = encodeLocalMediaEntries(nextList)) }
+        }
+    }
+
+    fun removeLocalMediaEntry(uri: Uri) {
+        var nextList: List<LocalMediaEntry> = emptyList()
+        _catalogState.update { st ->
+            nextList = st.localFiles.filterNot { it.uri == uri }
+            st.copy(localFiles = nextList)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            prefs.update { it.copy(localMediaJson = encodeLocalMediaEntries(nextList)) }
+        }
+        showToast("Yerel medya listeden kaldırıldı")
+    }
+
+    private fun encodeLocalMediaEntries(entries: List<LocalMediaEntry>): String {
+        val sb = StringBuilder("[")
+        entries.forEachIndexed { idx, e ->
+            if (idx > 0) sb.append(',')
+            sb.append("{\"uri\":").append(SimpleJson.quote(e.uri.toString()))
+                .append(",\"name\":").append(SimpleJson.quote(e.name))
+                .append(",\"mime\":").append(SimpleJson.quote(e.mimeType)).append('}')
+        }
+        sb.append(']')
+        return sb.toString()
+    }
+
+    private fun decodeLocalMediaEntries(raw: String?): List<LocalMediaEntry> {
+        val trimmed = raw?.trim().orEmpty()
+        if (!trimmed.startsWith("[")) return emptyList()
+        val arr = SimpleJson.parse(trimmed) as? List<*> ?: return emptyList()
+        return arr.mapNotNull { obj ->
+            val m = obj as? Map<*, *> ?: return@mapNotNull null
+            val uriStr = (m["uri"] as? String)?.trim().orEmpty()
+            if (uriStr.isBlank()) return@mapNotNull null
+            LocalMediaEntry(
+                uri = uriStr.toUri(),
+                name = (m["name"] as? String)?.ifBlank { "Yerel Dosya" } ?: "Yerel Dosya",
+                mimeType = (m["mime"] as? String)?.ifBlank { "video/*" } ?: "video/*"
+            )
         }
     }
 
@@ -1304,6 +1730,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTimeshiftMode(mode: TimeshiftMode) { viewModelScope.launch { prefs.update { it.copy(timeshiftMode = mode) } } }
     fun setTvPreviewEnabled(enabled: Boolean) { viewModelScope.launch { prefs.update { it.copy(tvPreviewEnabled = enabled) } } }
     fun setOpenLastChannel(enabled: Boolean) { viewModelScope.launch { prefs.update { it.copy(openLastChannelOnStart = enabled) } } }
+    fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        playbackCoordinator.setBackgroundPlaybackEnabled(enabled)
+        viewModelScope.launch { prefs.update { it.copy(backgroundPlaybackEnabled = enabled) } }
+        showToast(if (enabled) "Arka planda oynatma etkinleştirildi." else "Arka planda oynatma kapatıldı.")
+    }
     fun setAspectRatio(mode: AspectRatioMode) {
         playbackCoordinator.setAspectMode(mode)
         viewModelScope.launch { prefs.update { it.copy(aspectRatioMode = mode) } }
@@ -1611,6 +2042,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshDriveTransferInbox()
     }
 
+    fun reportDriveAuthFailure(message: String, statusCode: Int?, signingSha1: String?) {
+        flightRecorder.log(
+            category = "drive",
+            eventName = "DRIVE_AUTH_FAILED",
+            message = message,
+            severity = "ERROR",
+            details = mapOf(
+                "statusCode" to (statusCode ?: -1),
+                "sha1" to (signingSha1 ?: "unknown")
+            )
+        )
+        showToast(message)
+    }
+
     fun refreshDriveBackups() {
         val token = driveAccessToken
         if (token.isBlank()) {
@@ -1640,22 +2085,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            KeepAlive.acquire(getApplication(), "Google Drive yedeği yükleniyor…")
             _catalogState.update { it.copy(isDriveBusy = true) }
-            runCatching {
-                val envelope = backupManager.createEncryptedBackup(passphrase, selection)
-                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
-                val uploaded = GoogleDriveBackupClient.uploadEncryptedBackup(
-                    accessToken = token,
-                    fileName = "kizilkan-backup-$ts.kzbak",
-                    encryptedEnvelopeJson = envelope
-                )
-                val refreshed = runCatching { GoogleDriveBackupClient.listBackups(token) }
-                    .getOrDefault(listOf(uploaded) + _catalogState.value.driveBackups)
-                _catalogState.update { it.copy(driveBackups = refreshed, isDriveBusy = false) }
-                showToast("Şifreli yedek Google Drive'a yüklendi: ${uploaded.name}")
-            }.onFailure { err ->
-                _catalogState.update { it.copy(isDriveBusy = false) }
-                showToast("Drive yükleme hatası: ${err.message}")
+            try {
+                runCatching {
+                    val envelope = backupManager.createEncryptedBackup(passphrase, selection)
+                    val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
+                    val uploaded = GoogleDriveBackupClient.uploadEncryptedBackup(
+                        accessToken = token,
+                        fileName = "kizilkan-backup-$ts.kzbak",
+                        encryptedEnvelopeJson = envelope
+                    )
+                    val refreshed = runCatching { GoogleDriveBackupClient.listBackups(token) }
+                        .getOrDefault(listOf(uploaded) + _catalogState.value.driveBackups)
+                    _catalogState.update { it.copy(driveBackups = refreshed, isDriveBusy = false) }
+                    showToast("Şifreli yedek Google Drive'a yüklendi: ${uploaded.name}")
+                }.onFailure { err ->
+                    _catalogState.update { it.copy(isDriveBusy = false) }
+                    showToast("Drive yükleme hatası: ${err.message}")
+                }
+            } finally {
+                KeepAlive.release(getApplication())
             }
         }
     }
@@ -1671,15 +2121,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            KeepAlive.acquire(getApplication(), "Google Drive yedeği geri yükleniyor…")
             _catalogState.update { it.copy(isDriveBusy = true) }
-            runCatching {
-                val envelope = GoogleDriveBackupClient.downloadBackup(token, file.id)
-                val summary = backupManager.restoreEncryptedBackup(envelope, passphrase, selection)
-                _catalogState.update { it.copy(isDriveBusy = false) }
-                showToast("Drive yedeği geri yüklendi: ${summary.playlistsCount} liste, ${summary.groupsCount} özel grup")
-            }.onFailure { err ->
-                _catalogState.update { it.copy(isDriveBusy = false) }
-                showToast("Drive geri yükleme hatası: ${err.message}")
+            try {
+                runCatching {
+                    val envelope = GoogleDriveBackupClient.downloadBackup(token, file.id)
+                    val summary = backupManager.restoreEncryptedBackup(envelope, passphrase, selection)
+                    _catalogState.update { it.copy(isDriveBusy = false) }
+                    showToast("Drive yedeği geri yüklendi: ${summary.playlistsCount} liste, ${summary.groupsCount} özel grup")
+                }.onFailure { err ->
+                    _catalogState.update { it.copy(isDriveBusy = false) }
+                    showToast("Drive geri yükleme hatası: ${err.message}")
+                }
+            } finally {
+                KeepAlive.release(getApplication())
             }
         }
     }
@@ -1688,8 +2143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importTransferredPlaylists(items: List<PlaylistTransferItem>, onDone: () -> Unit = {}) {
         if (items.isEmpty()) return
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
+        launchTrackedImport("transfer_import", "Aktarılan ${items.size} liste içe aktarılıyor…") {
             _catalogState.update {
                 it.copy(
                     isImporting = true,
@@ -1733,12 +2187,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 backupPortals = backups,
                                 onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                             )
-                            launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(plEntity.id, session) }
+                            launchStalkerEnrichment(plEntity.id, session)
                             plEntity
                         }
                         else -> null
                     }
                     if (pl != null) {
+                        recordPlaylistAddedAt(pl.id)
                         importedCount++
                         lastPlaylistId = pl.id
                     }
@@ -1747,7 +2202,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (lastPlaylistId.isNotBlank()) selectPlaylist(lastPlaylistId)
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
             if (importedCount > 0) {
                 showToast("$importedCount oynatma listesi başarıyla aktarıldı!")
                 onDone()
@@ -1954,6 +2408,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     password = password,
                     speed = speed,
                     isPaused = { firebaseDiscoveryPaused },
+                    onMatchFound = { found ->
+                        _catalogState.update { cur ->
+                            val without = cur.firebaseXtreamMatches.filterNot {
+                                it.panelName == found.panelName && it.server.equals(found.server, ignoreCase = true)
+                            }
+                            cur.copy(firebaseXtreamMatches = without + found)
+                        }
+                    },
+                    onMatchUpdated = { updated ->
+                        _catalogState.update { cur ->
+                            val list = cur.firebaseXtreamMatches.map {
+                                if (it.panelName == updated.panelName && it.server.equals(updated.server, ignoreCase = true)) updated else it
+                            }
+                            cur.copy(firebaseXtreamMatches = list)
+                        }
+                    },
                     onProgress = { prog ->
                         _catalogState.update { it.copy(firebaseDiscoveryProgress = prog) }
                     }
@@ -2049,6 +2519,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profile = profile,
                     speed = speed,
                     isPaused = { firebaseDiscoveryPaused },
+                    onMatchFound = { found ->
+                        _catalogState.update { cur ->
+                            val without = cur.firebaseStbMatches.filterNot {
+                                it.panelName == found.panelName && it.portalBase.equals(found.portalBase, ignoreCase = true)
+                            }
+                            cur.copy(firebaseStbMatches = without + found)
+                        }
+                    },
+                    onMatchUpdated = { updated ->
+                        _catalogState.update { cur ->
+                            val list = cur.firebaseStbMatches.map {
+                                if (it.panelName == updated.panelName && it.portalBase.equals(updated.portalBase, ignoreCase = true)) updated else it
+                            }
+                            cur.copy(firebaseStbMatches = list)
+                        }
+                    },
                     onProgress = { prog ->
                         _catalogState.update { it.copy(firebaseDiscoveryProgress = prog) }
                     }
@@ -2079,6 +2565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         customName: String,
         username: String,
         password: String,
+        bypassDuplicateCheck: Boolean = false,
         onComplete: () -> Unit = {}
     ) {
         val binding = ServerCodeBinding(
@@ -2089,11 +2576,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preferredServer = match.server,
             validatedHosts = listOf(match.server),
             autoResolve = true,
-            allowDirectoryAlternatives = true
+            allowDirectoryAlternatives = true,
+            userAgent = match.userAgent
         )
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Firebase Xtream hesabı ekleniyor…", 0, 2, 0)) }
+        if (!bypassDuplicateCheck) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val dup = mergeManager.findDuplicateCandidateForAdd("xtream", match.server, username, password, "")
+                if (dup != null) {
+                    _catalogState.update {
+                        it.copy(
+                            pendingDuplicateAdd = PendingDuplicateAdd(
+                                existingPlaylist = dup,
+                                newHost = match.server,
+                                source = "xtream",
+                                onAppendBackupDns = {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        val updated = mergeManager.appendBackupDnsToExisting(dup.id, match.server, binding)
+                                        if (updated != null) {
+                                            selectPlaylist(updated.id)
+                                            _catalogState.update { st -> st.copy(firebaseXtreamMatches = emptyList()) }
+                                            showToast("Yedek DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
+                                            launch(Dispatchers.Main) { onComplete() }
+                                        }
+                                    }
+                                },
+                                onAddSeparately = {
+                                    confirmAddFirebaseXtreamMatch(match, customName, username, password, bypassDuplicateCheck = true, onComplete = onComplete)
+                                }
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                launch(Dispatchers.Main) {
+                    confirmAddFirebaseXtreamMatch(match, customName, username, password, bypassDuplicateCheck = true, onComplete = onComplete)
+                }
+            }
+            return
+        }
+
+        launchTrackedImport("fb_xtream_${UUID.randomUUID().toString().take(8)}", "Firebase Xtream ekleniyor: ${match.panelName}") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("Firebase Xtream hesabı ekleniyor…", 0, 2, 0)) }
             runCatching {
                 val pl = catalogRepo.addOrRefreshXtream(
                     existingId = null,
@@ -2105,6 +2628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     serverCodeBinding = binding,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
+                recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 _catalogState.update { it.copy(firebaseXtreamMatches = emptyList()) }
                 showToast("${pl.name}: ${pl.liveCount} canlı, ${pl.vodCount} film, ${pl.seriesCount} dizi yüklendi (DNS Self-Heal aktif)")
@@ -2112,13 +2636,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 showToast("Xtream ekleme hatası: ${err.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
     fun confirmAddFirebaseStbMatch(
         match: StbDiscoveryMatch,
         customName: String,
+        bypassDuplicateCheck: Boolean = false,
         onComplete: () -> Unit = {}
     ) {
         val binding = ServerCodeBinding(
@@ -2129,11 +2653,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preferredServer = match.portalBase,
             validatedHosts = listOf(match.portalBase),
             autoResolve = true,
-            allowDirectoryAlternatives = true
+            allowDirectoryAlternatives = true,
+            userAgent = match.userAgent
         )
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Firebase STB (MAG) hesabı ekleniyor…", 0, 5, 0)) }
+        if (!bypassDuplicateCheck) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val dup = mergeManager.findDuplicateCandidateForAdd("stalker", match.portalBase, "", "", match.mac)
+                if (dup != null) {
+                    _catalogState.update {
+                        it.copy(
+                            pendingDuplicateAdd = PendingDuplicateAdd(
+                                existingPlaylist = dup,
+                                newHost = match.portalBase,
+                                source = "stalker",
+                                onAppendBackupDns = {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        val updated = mergeManager.appendBackupDnsToExisting(dup.id, match.portalBase, binding)
+                                        if (updated != null) {
+                                            selectPlaylist(updated.id)
+                                            _catalogState.update { st -> st.copy(firebaseStbMatches = emptyList()) }
+                                            showToast("Yedek MAG DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
+                                            launch(Dispatchers.Main) { onComplete() }
+                                        }
+                                    }
+                                },
+                                onAddSeparately = {
+                                    confirmAddFirebaseStbMatch(match, customName, bypassDuplicateCheck = true, onComplete = onComplete)
+                                }
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                launch(Dispatchers.Main) {
+                    confirmAddFirebaseStbMatch(match, customName, bypassDuplicateCheck = true, onComplete = onComplete)
+                }
+            }
+            return
+        }
+
+        launchTrackedImport("fb_stb_${UUID.randomUUID().toString().take(8)}", "Firebase STB (MAG) ekleniyor: ${match.panelName}") {
+            _catalogState.update { it.copy(importProgress = ImportProgress("Firebase STB (MAG) hesabı ekleniyor…", 0, 5, 0)) }
             runCatching {
                 val (pl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
                     existingId = null,
@@ -2145,15 +2705,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     serverCodeBinding = binding,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
+                recordPlaylistAddedAt(pl.id)
                 selectPlaylist(pl.id)
                 _catalogState.update { it.copy(firebaseStbMatches = emptyList()) }
                 showToast("${pl.name}: ${pl.liveCount} canlı kanal hazır (DNS Self-Heal aktif). Film/Dizi arka planda yükleniyor…")
-                launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(pl.id, session) }
+                launchStalkerEnrichment(pl.id, session)
                 onComplete()
             }.onFailure { err ->
                 showToast("STB ekleme hatası: ${err.message}")
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
         }
     }
 
@@ -2208,10 +2768,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSelectedBulkMagResults(items: List<MagBulkResultItem>, onDone: () -> Unit = {}) {
         if (items.isEmpty()) return
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
+        launchTrackedImport("bulk_mag_import", "Seçili ${items.size} MAG hesabı ekleniyor…") {
             var added = 0
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Seçili MAG hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
+            _catalogState.update { it.copy(importProgress = ImportProgress("Seçili MAG hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
             for ((idx, item) in items.withIndex()) {
                 runCatching {
                     val (pl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
@@ -2228,11 +2787,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     )
                     added++
+                    recordPlaylistAddedAt(pl.id)
                     selectPlaylist(pl.id)
-                    launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(pl.id, session) }
+                    launchStalkerEnrichment(pl.id, session)
                 }
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
             showToast("$added/${items.size} MAG hesabı listeye eklendi")
             if (added > 0) onDone()
         }
@@ -2279,10 +2838,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSelectedBulkXtreamResults(items: List<XtreamBulkResultItem>, onDone: () -> Unit = {}) {
         if (items.isEmpty()) return
-        importJob?.cancel()
-        importJob = viewModelScope.launch {
+        launchTrackedImport("bulk_xtream_import", "Seçili ${items.size} Xtream hesabı ekleniyor…") {
             var added = 0
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Seçili Xtream hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
+            _catalogState.update { it.copy(importProgress = ImportProgress("Seçili Xtream hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
             for ((idx, item) in items.withIndex()) {
                 runCatching {
                     val pl = catalogRepo.addOrRefreshXtream(
@@ -2298,10 +2856,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     )
                     added++
+                    recordPlaylistAddedAt(pl.id)
                     selectPlaylist(pl.id)
                 }
             }
-            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
             showToast("$added/${items.size} Xtream hesabı listeye eklendi")
             if (added > 0) onDone()
         }
@@ -2330,6 +2888,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        activeImportJobs.values.forEach { it.cancel() }
+        activeImportJobs.clear()
+        stalkerEnrichJobs.values.forEach { it.cancel() }
+        stalkerEnrichJobs.clear()
         firebaseDiscoveryJob?.cancel()
         bulkMagJob?.cancel()
         bulkXtreamJob?.cancel()

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ sistem açılış ekranı: koyu zemin + ay-yıldız (ELITE splash ile aynı görünüm). -->
+    <style name="Theme.KizilkanPlayer" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/kizilkan_bg</item>
+        <item name="android:colorBackground">@color/kizilkan_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowSplashScreenBackground">@color/kizilkan_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/kizilkan_bg</item>
+        <item name="colorPrimary">@color/kizilkan_red</item>
+        <item name="colorPrimaryDark">@color/kizilkan_bg</item>
+        <item name="colorAccent">@color/kizilkan_red</item>
+    </style>
+</resources>

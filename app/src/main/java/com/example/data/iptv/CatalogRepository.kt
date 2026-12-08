@@ -52,9 +52,14 @@ class CatalogRepository(
         val activeBinding = serverCodeBinding ?: ServerCodeBinding.fromJson(existing?.serverCodeSourcesJson)
         var normHost = HttpClients.normalizeBaseUrl(host)
         var finalBinding = activeBinding
+        val effectiveHeaders = LinkedHashMap(customHeaders)
+        val panelUa = activeBinding?.effectiveUserAgent().orEmpty()
+        if (panelUa.isNotBlank() && effectiveHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            effectiveHeaders["User-Agent"] = panelUa
+        }
         onProgress(ImportProgress("Xtream hesabı doğrulanıyor…", 0, 2, 0))
         val info = try {
-            XtreamClient.authenticate(normHost, username.trim(), password.trim(), customHeaders)
+            XtreamClient.authenticate(normHost, username.trim(), password.trim(), effectiveHeaders)
         } catch (primaryErr: Throwable) {
             if (activeBinding != null && activeBinding.autoResolve) {
                 onProgress(ImportProgress("DNS yanıt vermedi — Firebase rehberinden güncel DNS aranıyor…", 0, 2, 0))
@@ -63,10 +68,14 @@ class CatalogRepository(
                     currentHost = normHost,
                     username = username.trim(),
                     password = password.trim(),
-                    customHeaders = customHeaders
+                    customHeaders = effectiveHeaders
                 )
                 normHost = HttpClients.normalizeBaseUrl(healed.resolvedHost)
                 finalBinding = healed.updatedBinding
+                val healedUa = finalBinding.effectiveUserAgent()
+                if (healedUa.isNotBlank() && effectiveHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                    effectiveHeaders["User-Agent"] = healedUa
+                }
                 if (healed.swapped) {
                     flightRecorder.log(
                         category = "catalog",
@@ -90,12 +99,13 @@ class CatalogRepository(
                 baseHost = normHost,
                 username = username.trim(),
                 password = password.trim(),
-                customHeaders = customHeaders,
+                customHeaders = effectiveHeaders,
                 onBatch = { batch -> db.mediaItemDao().insertBatch(batch) },
                 onProgress = onProgress
             )
 
             // Atomic commit: swap staging rows into final playlistId so interrupted imports never wipe working data
+            val nextSortOrder = existing?.sortOrder ?: (db.playlistDao().maxSortOrder() + 1)
             val finalPlaylist = PlaylistEntity(
                 id = playlistId,
                 name = name.ifBlank { finalBinding?.panelName ?: normHost.substringAfter("://").substringBefore("/") },
@@ -110,13 +120,13 @@ class CatalogRepository(
                 status = info.status,
                 backupHostsJson = HttpClients.encodeStringList(backupHosts),
                 serverCodeSourcesJson = finalBinding?.toJson() ?: existing?.serverCodeSourcesJson ?: "[]",
-                customHeadersJson = HttpClients.encodeHeadersMap(customHeaders),
+                customHeadersJson = HttpClients.encodeHeadersMap(effectiveHeaders),
                 liveCount = live,
                 vodCount = vod,
                 seriesCount = series,
                 epgUrl = epgUrl,
                 lastUpdatedAt = System.currentTimeMillis(),
-                sortOrder = existing?.sortOrder ?: 0
+                sortOrder = nextSortOrder
             )
 
             val diff = commitStagingToFinal(tempId, finalPlaylist, isRefresh = existing != null)
@@ -162,6 +172,7 @@ class CatalogRepository(
                 onProgress = onProgress
             )
 
+            val nextSortOrder = existing?.sortOrder ?: (db.playlistDao().maxSortOrder() + 1)
             val finalPlaylist = PlaylistEntity(
                 id = playlistId,
                 name = name.ifBlank { "M3U Liste" },
@@ -175,7 +186,7 @@ class CatalogRepository(
                 seriesCount = parseResult.seriesCount,
                 epgUrl = epgUrl.ifBlank { parseResult.detectedEpgUrl },
                 lastUpdatedAt = System.currentTimeMillis(),
-                sortOrder = existing?.sortOrder ?: 0
+                sortOrder = nextSortOrder
             )
             val diff = commitStagingToFinal(tempId, finalPlaylist, isRefresh = existing != null)
             diff?.let { _lastRefreshDiff.value = it }
@@ -377,6 +388,7 @@ class CatalogRepository(
                     onProgress = onProgress
                 )
             }
+            val nextSortOrder = db.playlistDao().maxSortOrder() + 1
             val finalPlaylist = PlaylistEntity(
                 id = playlistId,
                 name = name.ifBlank { "Yerel M3U" },
@@ -386,7 +398,8 @@ class CatalogRepository(
                 vodCount = result.vodCount,
                 seriesCount = result.seriesCount,
                 epgUrl = result.detectedEpgUrl,
-                lastUpdatedAt = System.currentTimeMillis()
+                lastUpdatedAt = System.currentTimeMillis(),
+                sortOrder = nextSortOrder
             )
             commitStagingToFinal(tempId, finalPlaylist, isRefresh = false)
             flightRecorder.log("catalog", "M3U_FILE_IMPORT_OK", "Yerel M3U içe aktarıldı: ${result.liveCount + result.vodCount + result.seriesCount} öğe")
@@ -417,6 +430,7 @@ class CatalogRepository(
         val activeBinding = serverCodeBinding ?: ServerCodeBinding.fromJson(existing?.serverCodeSourcesJson)
         var effectivePortal = HttpClients.normalizeBaseUrl(portal)
         var finalBinding = activeBinding
+        val panelUa = activeBinding?.effectiveUserAgent().orEmpty()
         onProgress(ImportProgress("MAG portal keşfi ve el sıkışması başlatılıyor…", 0, 5, 0))
         val session = try {
             StalkerClient.handshake(
@@ -424,6 +438,7 @@ class CatalogRepository(
                 macInput = mac,
                 preferredProfile = profile,
                 discoveryScope = discoveryScope,
+                customUserAgent = panelUa,
                 onStatus = { stage ->
                     onProgress(ImportProgress(stage, 0, 12, System.currentTimeMillis() - started))
                 }
@@ -453,6 +468,10 @@ class CatalogRepository(
             }
         }
 
+        if (session.accountStatus.equals("Blocked", ignoreCase = true)) {
+            throw IOException("MAG hesabı portal tarafından engellenmiş veya devre dışı bırakılmış.")
+        }
+
         val playlistId = existingId ?: "pl_${UUID.randomUUID().toString().take(12)}"
         val tempId = "${playlistId}_staging"
 
@@ -464,6 +483,16 @@ class CatalogRepository(
                 onBatch = { batch -> db.mediaItemDao().insertBatch(batch) },
                 onProgress = onProgress
             )
+            if (liveCount <= 0) {
+                throw IOException("MAG portalından hiç canlı kanal alınamadı (0 kanal). MAC adresi pasif, süresi dolmuş veya portal uyumsuz olabilir.")
+            }
+            val nextSortOrder = existing?.sortOrder ?: (db.playlistDao().maxSortOrder() + 1)
+            val effectiveUa = finalBinding?.effectiveUserAgent().orEmpty()
+            val savedHeaders = if (effectiveUa.isNotBlank()) {
+                HttpClients.encodeHeadersMap(mapOf("User-Agent" to effectiveUa))
+            } else {
+                existing?.customHeadersJson ?: "{}"
+            }
             val finalPlaylist = PlaylistEntity(
                 id = playlistId,
                 name = name.ifBlank { finalBinding?.panelName ?: "MAG ${mac.takeLast(5)}" },
@@ -475,14 +504,17 @@ class CatalogRepository(
                 stalkerResolvedPortal = session.portalEndpoint,
                 expDate = session.expDate,
                 createdAtRaw = session.createdAt,
-                status = "Active",
+                maxConnections = session.maxConnections,
+                activeConnections = session.activeConnections,
+                status = session.accountStatus.ifBlank { "Active" },
                 backupHostsJson = HttpClients.encodeStringList(backupPortals),
                 serverCodeSourcesJson = finalBinding?.toJson() ?: existing?.serverCodeSourcesJson ?: "[]",
+                customHeadersJson = savedHeaders,
                 liveCount = liveCount,
                 vodCount = existing?.vodCount ?: 0,
                 seriesCount = existing?.seriesCount ?: 0,
                 lastUpdatedAt = System.currentTimeMillis(),
-                sortOrder = existing?.sortOrder ?: 0
+                sortOrder = nextSortOrder
             )
             val diff = commitStagingToFinal(tempId, finalPlaylist, isRefresh = existing != null)
             diff?.let { _lastRefreshDiff.value = it }

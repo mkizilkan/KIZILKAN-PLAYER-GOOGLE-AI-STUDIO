@@ -2,7 +2,7 @@ package com.example.player
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 
 /**
  * Launches external video players (VLC, MX Player, Nova, Just Player, etc.)
@@ -18,7 +18,7 @@ object ExternalPlayerLauncher {
     ): Boolean {
         if (streamUrl.isBlank()) return false
         return runCatching {
-            val uri = Uri.parse(streamUrl)
+            val uri = streamUrl.toUri()
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "video/*")
                 putExtra("title", title)

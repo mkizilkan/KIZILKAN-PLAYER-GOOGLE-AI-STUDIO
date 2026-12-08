@@ -17,8 +17,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -26,6 +30,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -57,12 +62,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.unit.sp
 import com.example.data.iptv.DirectoryPanel
 import com.example.data.iptv.DirectoryScope
 import com.example.data.iptv.DiscoveryProgress
 import com.example.data.iptv.DnsReachabilityResult
 import com.example.data.iptv.FirebaseDnsClient
 import com.example.data.iptv.FirebaseDnsDirectory
+import com.example.data.iptv.PlaylistExpiry
 import com.example.data.iptv.ScanSpeedProfile
 import com.example.data.iptv.SingleDiscoveryMode
 import com.example.data.iptv.StbAddMode
@@ -70,6 +77,8 @@ import com.example.data.iptv.StbDiscoveryMatch
 import com.example.data.iptv.XtreamDiscoveryMatch
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.tvFocusSurface
+import java.text.NumberFormat
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 /**
@@ -376,7 +385,7 @@ fun PanelDnsPickerDialog(
                                 val statusColor = when {
                                     info == null -> palette.textSecondary
                                     info.guarded -> palette.warning
-                                    info.httpStatus != null && info.httpStatus in 200..399 -> Color(0xFF4CAF50)
+                                    info.httpStatus != null && info.httpStatus in 200..399 -> palette.success
                                     else -> palette.danger
                                 }
                                 Text(statusText, style = MaterialTheme.typography.labelSmall, color = statusColor)
@@ -443,7 +452,7 @@ fun DiscoveryProgressCard(
     val fraction = if (progress.total > 0) (progress.tested.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f) else 0f
     Card(
         colors = CardDefaults.cardColors(containerColor = palette.surfaceElevated),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, palette.primary)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -455,10 +464,33 @@ fun DiscoveryProgressCard(
                     color = palette.textPrimary
                 )
                 Text(
-                    "${progress.tested}/${progress.total} DNS • ${progress.found} bulundu",
+                    "${progress.tested}/${progress.total} DNS",
                     style = MaterialTheme.typography.labelSmall,
-                    color = palette.primary
+                    color = palette.textSecondary
                 )
+            }
+            if (progress.found > 0) {
+                Surface(
+                    color = palette.success.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, palette.success.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth().testTag("discovery_found_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = palette.success, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "${progress.found} HESAP BULUNDU",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.8.sp,
+                            color = palette.success
+                        )
+                    }
+                }
             }
             LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
             if (progress.currentLabel.isNotBlank()) {
@@ -506,55 +538,228 @@ fun FirebasePrivacyBanner(text: String) {
 }
 
 @Composable
+private fun DiscoveryFoundHeader(count: Int, subtitle: String) {
+    val palette = LocalKizilkanPalette.current
+    Surface(
+        color = palette.success.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.5.dp, palette.success.copy(alpha = 0.8f)),
+        modifier = Modifier.fillMaxWidth().testTag("discovery_matches_header")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = palette.success, modifier = Modifier.size(20.dp))
+                Text(
+                    text = "$count HESAP BULUNDU",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.8.sp,
+                    color = palette.success
+                )
+            }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = palette.success
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryAccountStatCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalKizilkanPalette.current
+    Surface(
+        color = palette.background,
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, palette.border),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = valueColor, modifier = Modifier.size(15.dp))
+            Column {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+private fun formatDiscoveryCount(value: Int?): String {
+    if (value == null) return "…"
+    return NumberFormat.getIntegerInstance(Locale.forLanguageTag("tr-TR")).format(value)
+}
+
+private fun formatDiscoveryExpiry(rawExp: String): Pair<String, Int?> {
+    if (rawExp.isBlank() || PlaylistExpiry.isUnlimited(rawExp)) {
+        return "Sınırsız" to null
+    }
+    val ms = PlaylistExpiry.parseMs(rawExp) ?: return rawExp to null
+    val days = PlaylistExpiry.remainingDays(ms)
+    val dateStr = PlaylistExpiry.formatDateTr(ms)
+    val text = when {
+        days < 0 -> "$dateStr (Doldu)"
+        days == 0 -> "$dateStr (Bugün)"
+        else -> "$dateStr ($days gün)"
+    }
+    return text to days
+}
+
+@Composable
 fun XtreamDiscoveryMatchList(
     matches: List<XtreamDiscoveryMatch>,
     isImporting: Boolean,
     onAddMatch: (XtreamDiscoveryMatch) -> Unit
 ) {
     val palette = LocalKizilkanPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "Doğrulanan Xtream Eşleşmeleri (${matches.size})",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-            color = palette.primary
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        DiscoveryFoundHeader(count = matches.size, subtitle = "XTREAM")
         matches.forEach { m ->
+            val (expiryText, expiryDays) = remember(m.expDate) { formatDiscoveryExpiry(m.expDate) }
+            val expiryColor = when {
+                expiryDays == null -> palette.success
+                expiryDays < 0 -> palette.danger
+                expiryDays <= 7 -> palette.warning
+                else -> palette.success
+            }
+            val isActiveStatus = m.status.equals("Active", ignoreCase = true)
             Card(
-                colors = CardDefaults.cardColors(containerColor = palette.background),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, palette.primary)
+                colors = CardDefaults.cardColors(containerColor = palette.surface),
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(1.5.dp, palette.success.copy(alpha = 0.75f)),
+                modifier = Modifier.fillMaxWidth().testTag("xtream_discovery_card")
             ) {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            m.panelName + if (m.code.isNotBlank()) " • Kod ${m.code}" else "",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = m.panelName + if (m.code.isNotBlank()) " • Kod ${m.code}" else "",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Surface(
+                                    color = (if (isActiveStatus) palette.success else palette.warning).copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (isActiveStatus) "AKTİF" else m.status.uppercase(Locale.forLanguageTag("tr-TR")),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isActiveStatus) palette.success else palette.warning,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = m.server,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { onAddMatch(m) },
+                            enabled = !isImporting,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.testTag("confirm_xtream_match_btn")
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Ekle")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DiscoveryAccountStatCell(
+                            label = "Bitiş Tarihi",
+                            value = expiryText,
+                            valueColor = expiryColor,
+                            icon = Icons.Default.CalendarMonth,
+                            modifier = Modifier.weight(1.35f)
                         )
-                        Text(m.server, style = MaterialTheme.typography.labelSmall, color = palette.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            "Durum: ${m.status} • Bağlantı: ${m.activeConnections}/${m.maxConnections}" +
-                                if (m.expDate.isNotBlank()) " • Bitiş: ${m.expDate}" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary
+                        DiscoveryAccountStatCell(
+                            label = "Maks. Kullanıcı",
+                            value = "${m.activeConnections}/${m.maxConnections} (Maks ${m.maxConnections})",
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Group,
+                            modifier = Modifier.weight(1f)
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onAddMatch(m) },
-                        enabled = !isImporting,
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                        modifier = Modifier.testTag("confirm_xtream_match_btn")
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Ekle")
+                        DiscoveryAccountStatCell(
+                            label = "Kanal",
+                            value = formatDiscoveryCount(m.liveCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.LiveTv,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiscoveryAccountStatCell(
+                            label = "Film",
+                            value = formatDiscoveryCount(m.vodCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Movie,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiscoveryAccountStatCell(
+                            label = "Dizi",
+                            value = formatDiscoveryCount(m.seriesCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Tv,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -569,49 +774,126 @@ fun StbDiscoveryMatchList(
     onAddMatch: (StbDiscoveryMatch) -> Unit
 ) {
     val palette = LocalKizilkanPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "Doğrulanan Tekli STB (MAG) Eşleşmeleri (${matches.size})",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-            color = palette.primary
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        DiscoveryFoundHeader(count = matches.size, subtitle = "STB / MAG")
         matches.forEach { m ->
+            val (expiryText, expiryDays) = remember(m.expDate) { formatDiscoveryExpiry(m.expDate) }
+            val expiryColor = when {
+                expiryDays == null -> palette.success
+                expiryDays < 0 -> palette.danger
+                expiryDays <= 7 -> palette.warning
+                else -> palette.success
+            }
+            val isActiveStatus = m.status.equals("Active", ignoreCase = true)
             Card(
-                colors = CardDefaults.cardColors(containerColor = palette.background),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, palette.primary)
+                colors = CardDefaults.cardColors(containerColor = palette.surface),
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(1.5.dp, palette.success.copy(alpha = 0.75f)),
+                modifier = Modifier.fillMaxWidth().testTag("stb_discovery_card")
             ) {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            m.panelName + if (m.code.isNotBlank()) " • Kod ${m.code}" else "",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = m.panelName + if (m.code.isNotBlank()) " • Kod ${m.code}" else "",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Surface(
+                                    color = (if (isActiveStatus) palette.success else palette.warning).copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (isActiveStatus) "AKTİF" else m.status.uppercase(Locale.forLanguageTag("tr-TR")),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isActiveStatus) palette.success else palette.warning,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${m.portalBase} • MAC: ${m.mac} (${m.profile})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { onAddMatch(m) },
+                            enabled = !isImporting,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.testTag("confirm_stb_match_btn")
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Ekle")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DiscoveryAccountStatCell(
+                            label = "Bitiş Tarihi",
+                            value = expiryText,
+                            valueColor = expiryColor,
+                            icon = Icons.Default.CalendarMonth,
+                            modifier = Modifier.weight(1.35f)
                         )
-                        Text(m.portalBase, style = MaterialTheme.typography.labelSmall, color = palette.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            "MAC: ${m.mac} • ${m.profile}" +
-                                if (m.expDate.isNotBlank()) " • Bitiş: ${m.expDate}" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary
+                        DiscoveryAccountStatCell(
+                            label = "Maks. Kullanıcı",
+                            value = "Maks ${m.maxConnections}",
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Group,
+                            modifier = Modifier.weight(1f)
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onAddMatch(m) },
-                        enabled = !isImporting,
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                        modifier = Modifier.testTag("confirm_stb_match_btn")
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Ekle")
+                        DiscoveryAccountStatCell(
+                            label = "Kanal",
+                            value = formatDiscoveryCount(m.liveCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.LiveTv,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiscoveryAccountStatCell(
+                            label = "Film",
+                            value = formatDiscoveryCount(m.vodCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Movie,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiscoveryAccountStatCell(
+                            label = "Dizi",
+                            value = formatDiscoveryCount(m.seriesCount),
+                            valueColor = palette.textPrimary,
+                            icon = Icons.Default.Tv,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }

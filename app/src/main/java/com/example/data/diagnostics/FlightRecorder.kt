@@ -61,6 +61,7 @@ class FlightRecorder(private val dao: FlightEventDao) {
         val sb = StringBuilder()
         sb.appendLine("# KIZILKAN Player — Flight Recorder Raporu")
         sb.appendLine("- Oluşturma: ${fmt.format(Date())}")
+        sb.appendLine("- Veritabanı Sürümü: v${com.example.data.db.AppDatabase.CURRENT_VERSION}")
         sb.appendLine("- Kayıt Sayısı: ${events.size}")
         sb.appendLine("- Gizlilik: Parola, token, MAC, PIN ve çerez bilgileri otomatik maskelenmiştir.")
         sb.appendLine()
@@ -87,6 +88,7 @@ class FlightRecorder(private val dao: FlightEventDao) {
         }
         return JSONObject().apply {
             put("app", "KIZILKAN Player Native")
+            put("dbVersion", com.example.data.db.AppDatabase.CURRENT_VERSION)
             put("exportedAt", System.currentTimeMillis())
             put("events", arr)
         }.toString(2)

@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -79,22 +80,29 @@ fun WelcomeWizardScreen(
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf("") }
 
-    Box(
+    val gradientTopColor = palette.primary.copy(alpha = 0.22f).compositeOver(palette.background)
+
+    Surface(
+        color = palette.background,
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        palette.primary.copy(alpha = 0.22f),
-                        palette.background,
-                        palette.background
+            .testTag("welcome_wizard_screen")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            gradientTopColor,
+                            palette.background,
+                            palette.background
+                        )
                     )
                 )
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .testTag("welcome_wizard_screen"),
-        contentAlignment = Alignment.TopCenter
-    ) {
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            contentAlignment = Alignment.TopCenter
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -344,6 +352,7 @@ fun WelcomeWizardScreen(
                     color = palette.textSecondary
                 )
             }
+        }
         }
     }
 }

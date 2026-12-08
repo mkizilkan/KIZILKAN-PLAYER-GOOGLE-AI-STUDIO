@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -166,7 +167,14 @@ data class UserSettings(
     val tvLastFocusKey: String = "",
     val googleDriveClientId: String = "",
     val bulkAccountAddEnabled: Boolean = true,
-    val firebaseCodeSourceUrl: String = com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE
+    val firebaseCodeSourceUrl: String = com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+    val playlistSortMode: String = "manual",
+    val playlistPinnedFirst: Boolean = true,
+    val playlistPinnedIds: Set<String> = emptySet(),
+    val playlistLocalMetaJson: String = "{}",
+    val playlistOrderMigratedV1: Boolean = false,
+    val localMediaJson: String = "[]",
+    val backgroundPlaybackEnabled: Boolean = false
 ) {
     val coloredRemoteMap: ColoredRemoteMap
         get() = ColoredRemoteMap.fromJson(coloredRemoteJson)
@@ -199,6 +207,13 @@ class AppPreferences(private val context: Context) {
         val GOOGLE_DRIVE_CLIENT_ID = stringPreferencesKey("google_drive_client_id")
         val BULK_ACCOUNT_ADD_ENABLED = booleanPreferencesKey("bulk_account_add_enabled")
         val FIREBASE_CODE_SOURCE_URL = stringPreferencesKey("firebase_code_source_url")
+        val PLAYLIST_SORT_MODE = stringPreferencesKey("playlist_sort_mode")
+        val PLAYLIST_PINNED_FIRST = booleanPreferencesKey("playlist_pinned_first")
+        val PLAYLIST_PINNED_IDS = stringSetPreferencesKey("playlist_pinned_ids")
+        val PLAYLIST_LOCAL_META_JSON = stringPreferencesKey("playlist_local_meta_json")
+        val PLAYLIST_ORDER_MIGRATED_V1 = booleanPreferencesKey("playlist_order_migrated_v1")
+        val LOCAL_MEDIA_JSON = stringPreferencesKey("local_media_json")
+        val BACKGROUND_PLAYBACK_ENABLED = booleanPreferencesKey("background_playback_enabled")
     }
 
     private fun readFrom(p: Preferences): UserSettings = UserSettings(
@@ -228,7 +243,14 @@ class AppPreferences(private val context: Context) {
         bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: true,
         firebaseCodeSourceUrl = p[Keys.FIREBASE_CODE_SOURCE_URL]
             ?.takeIf { it.isNotBlank() }
-            ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE
+            ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+        playlistSortMode = p[Keys.PLAYLIST_SORT_MODE] ?: "manual",
+        playlistPinnedFirst = p[Keys.PLAYLIST_PINNED_FIRST] ?: true,
+        playlistPinnedIds = p[Keys.PLAYLIST_PINNED_IDS] ?: emptySet(),
+        playlistLocalMetaJson = p[Keys.PLAYLIST_LOCAL_META_JSON] ?: "{}",
+        playlistOrderMigratedV1 = p[Keys.PLAYLIST_ORDER_MIGRATED_V1] ?: false,
+        localMediaJson = p[Keys.LOCAL_MEDIA_JSON] ?: "[]",
+        backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false
     )
 
     val settingsFlow: Flow<UserSettings> = context.appPrefsDataStore.data.map { readFrom(it) }
@@ -261,6 +283,13 @@ class AppPreferences(private val context: Context) {
             p[Keys.GOOGLE_DRIVE_CLIENT_ID] = next.googleDriveClientId
             p[Keys.BULK_ACCOUNT_ADD_ENABLED] = next.bulkAccountAddEnabled
             p[Keys.FIREBASE_CODE_SOURCE_URL] = next.firebaseCodeSourceUrl
+            p[Keys.PLAYLIST_SORT_MODE] = next.playlistSortMode
+            p[Keys.PLAYLIST_PINNED_FIRST] = next.playlistPinnedFirst
+            p[Keys.PLAYLIST_PINNED_IDS] = next.playlistPinnedIds
+            p[Keys.PLAYLIST_LOCAL_META_JSON] = next.playlistLocalMetaJson
+            p[Keys.PLAYLIST_ORDER_MIGRATED_V1] = next.playlistOrderMigratedV1
+            p[Keys.LOCAL_MEDIA_JSON] = next.localMediaJson
+            p[Keys.BACKGROUND_PLAYBACK_ENABLED] = next.backgroundPlaybackEnabled
         }
     }
 }

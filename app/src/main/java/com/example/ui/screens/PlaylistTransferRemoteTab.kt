@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import androidx.core.graphics.createBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -88,7 +89,7 @@ import kotlinx.coroutines.launch
 fun generateQrImageBitmap(content: String, sizePx: Int = 512): ImageBitmap? = runCatching {
     val hints = mapOf(EncodeHintType.MARGIN to 1)
     val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-    val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
     val pixels = IntArray(matrix.width * matrix.height)
     for (y in 0 until matrix.height) {
         val offset = y * matrix.width
@@ -224,7 +225,8 @@ fun RemoteTransferTabContent(
     onSendToDriveInbox: (List<PlaylistEntity>, String) -> Unit,
     onReceiveFromDriveInbox: (DriveBackupFile, String, Boolean, (PlaylistTransferBundle) -> Unit) -> Unit,
     onBundleReadyForConfirm: (PlaylistTransferBundle) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onDriveAuthFailed: (String, Int?, String?) -> Unit = { msg, _, _ -> onShowMessage(msg) }
 ) {
     val palette = LocalKizilkanPalette.current
     val context = LocalContext.current
@@ -327,7 +329,7 @@ fun RemoteTransferTabContent(
                                             IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
                                         )
                                     }
-                                    is DriveAuthOutcome.Failed -> onShowMessage(outcome.message)
+                                    is DriveAuthOutcome.Failed -> onDriveAuthFailed(outcome.message, outcome.statusCode, outcome.signingSha1)
                                 }
                             }
                         },

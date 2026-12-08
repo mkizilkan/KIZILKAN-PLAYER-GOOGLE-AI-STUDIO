@@ -10,9 +10,12 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.core.net.toUri
 import com.example.data.diagnostics.FlightRecorder
 import com.example.player.PlaybackRequest
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +47,13 @@ class CastController(
 
     fun initialize() {
         if (castContext != null) return
+        val gmsStatus = runCatching {
+            GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+        }.getOrDefault(ConnectionResult.SERVICE_MISSING)
+        if (gmsStatus != ConnectionResult.SUCCESS) {
+            _state.value = _state.value.copy(available = false)
+            return
+        }
         runCatching {
             val ctx = CastContext.getSharedInstance(context)
             castContext = ctx
@@ -106,7 +116,7 @@ class CastController(
                 .setSubtitle(request.subtitle)
                 .apply {
                     if (request.logoUrl.startsWith("http")) {
-                        setArtworkUri(Uri.parse(request.logoUrl))
+                        setArtworkUri(request.logoUrl.toUri())
                     }
                 }
                 .build()

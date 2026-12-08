@@ -25,8 +25,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomGroupEntity::class,
         CustomGroupItemEntity::class
     ],
-    version = 4,
-    exportSchema = false
+    version = AppDatabase.CURRENT_VERSION,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -44,6 +44,13 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun customGroupDao(): CustomGroupDao
 
     companion object {
+        const val CURRENT_VERSION = 4
+
+        /**
+         * Şema Politikası (H3):
+         * Yeni Entity alanı = version+1 + MIGRATION_x_y + addMigrations(...).
+         * Destructive migration fallback kesinlikle YASAKTIR; kullanıcı verileri asla sessizce silinmez.
+         */
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -62,7 +69,6 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                     .addMigrations(MIGRATION_3_4)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }

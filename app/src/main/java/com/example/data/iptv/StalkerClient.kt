@@ -5,6 +5,8 @@ import com.example.data.db.PlaylistEntity
 import com.example.data.db.SearchNormalizer
 import com.example.data.net.HttpClients
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -24,7 +26,10 @@ data class StalkerSession(
     val profile: String,
     val expDate: String,
     val createdAt: String,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val accountStatus: String = "Active",
+    val maxConnections: Int = 1,
+    val activeConnections: Int = 0
 )
 
 enum class MagAccountStatus(val key: String, val label: String) {
@@ -71,10 +76,16 @@ object StalkerClient {
         else -> "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
     }
 
-    fun buildStalkerHeaders(portalEndpoint: String, mac: String, token: String, profile: String): Map<String, String> {
+    fun buildStalkerHeaders(
+        portalEndpoint: String,
+        mac: String,
+        token: String,
+        profile: String,
+        customUserAgent: String = ""
+    ): Map<String, String> {
         val cookie = "mac=${URLEncoder.encode(mac.uppercase(), "UTF-8")}; stb_lang=en; timezone=Europe/Istanbul"
         val map = linkedMapOf(
-            "User-Agent" to userAgentForProfile(profile),
+            "User-Agent" to customUserAgent.trim().ifBlank { userAgentForProfile(profile) },
             "X-User-Agent" to "Model: ${profile.uppercase()}; Link: WiFi",
             "Cookie" to cookie,
             "Referer" to portalEndpoint.substringBefore("portal.php").substringBefore("server/load.php")
@@ -85,6 +96,81 @@ object StalkerClient {
         return map
     }
 
+    /**
+     * Stalker/Ministra profile blocked evaluation (ELITE v18.7.7 rule):
+     * Numeric `status: 0` in Stalker `get_profile` means ACTIVE (enabled).
+     * Account is blocked ONLY when `blocked` is truthy (`1`/`"1"`/`true`), numeric `status == 1`,
+     * or textual `status` explicitly indicates blocked/disabled/banned/suspended.
+     */
+    internal fun isProfileBlocked(profMap: Map<*, *>?): Boolean {
+        if (profMap == null) return false
+        val blockedVal = profMap["blocked"]
+        val isBlockedFlag = when (blockedVal) {
+            is Boolean -> blockedVal
+            is Number -> blockedVal.toInt() == 1
+            is String -> blockedVal.trim().let { it == "1" || it.equals("true", ignoreCase = true) }
+            else -> false
+        }
+        if (isBlockedFlag) return true
+
+        val statusVal = profMap["status"]
+        return when (statusVal) {
+            is Number -> statusVal.toInt() == 1 // 0 = active in Stalker, 1 = off/blocked
+            is String -> {
+                val s = statusVal.trim().lowercase()
+                s == "1" || s == "blocked" || s == "disabled" || s == "banned" ||
+                    s == "suspended" || s == "off" || s == "expired" || s == "inactive"
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * Extracts MAG subscription expiry date with proper field priority:
+     * 1. expire_billing_date (profile / account_info)
+     * 2. end_date
+     * 3. exp_date
+     * 4. tariff_plan (only if parseable as a real date)
+     * 5. phone ONLY as last fallback AND ONLY if it parses as a real date (never a phone number!)
+     */
+    internal fun extractExpiryDate(accMap: Map<*, *>?, profMap: Map<*, *>?): String {
+        fun cleanField(map: Map<*, *>?, key: String): String {
+            val v = map?.get(key)?.toString()?.trim().orEmpty()
+            if (v.isBlank() || v.equals("null", true) || v == "0" || v.startsWith("0000-") || v.startsWith("0002-")) {
+                return ""
+            }
+            return v
+        }
+        val directCandidates = listOf(
+            cleanField(profMap, "expire_billing_date"),
+            cleanField(accMap, "expire_billing_date"),
+            cleanField(accMap, "end_date"),
+            cleanField(profMap, "end_date"),
+            cleanField(accMap, "exp_date"),
+            cleanField(profMap, "exp_date")
+        )
+        directCandidates.firstOrNull { it.isNotBlank() && (PlaylistExpiry.parseMs(it) != null || PlaylistExpiry.isUnlimited(it)) }
+            ?.let { return it }
+
+        // Fallback: tariff_plan or phone ONLY when they actually represent a valid date
+        val fallbackCandidates = listOf(
+            cleanField(accMap, "tariff_plan"),
+            cleanField(profMap, "tariff_plan"),
+            cleanField(accMap, "phone"),
+            cleanField(profMap, "phone")
+        )
+        fallbackCandidates.firstOrNull { it.isNotBlank() && PlaylistExpiry.parseMs(it) != null }
+            ?.let { return it }
+
+        // If a direct field had non-empty non-sentinel text (e.g., "Unlimited"), still return it
+        return directCandidates.firstOrNull { it.isNotBlank() }.orEmpty()
+    }
+
+    private fun parseJsObjectMap(rawJson: String): Map<*, *>? {
+        val root = SimpleJson.parse(rawJson) as? Map<*, *> ?: return null
+        return root["js"] as? Map<*, *>
+    }
+
     suspend fun handshake(
         portalInput: String,
         macInput: String,
@@ -92,6 +178,7 @@ object StalkerClient {
         discoveryScope: MagDiscoveryScope = MagDiscoveryScope.FALLBACK,
         budgetProfile: MagBudgetProfile = MagBudgetProfile.BALANCED,
         client: OkHttpClient = HttpClients.apiClient,
+        customUserAgent: String = "",
         onStatus: (suspend (String) -> Unit)? = null
     ): StalkerSession = withContext(Dispatchers.IO) {
         val mac = macInput.trim().uppercase()
@@ -129,24 +216,35 @@ object StalkerClient {
             for (profile in profiles) {
                 try {
                     onStatus?.invoke("MAG el sıkışması ($profile): $endpoint")
-                    val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile)
+                    val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile, customUserAgent)
                     val hsUrl = "$endpoint?type=stb&action=handshake&token=&JsHttpRequest=1-xml"
                     val hsJson = JSONObject(getJson(hsUrl, baseHeaders, client))
                     val token = hsJson.optJSONObject("js")?.optString("token").orEmpty()
                     if (token.isBlank()) continue
 
-                    val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile)
-                    runCatching {
+                    val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile, customUserAgent)
+                    val profBody = runCatching {
                         getJson("$endpoint?type=stb&action=get_profile&hd=1&ver=ImageDescription&num_banks=2&stb_type=$profile&JsHttpRequest=1-xml", authHeaders, client)
+                    }.getOrDefault("")
+                    val profMap = parseJsObjectMap(profBody)
+
+                    val accBody = runCatching {
+                        getJson("$endpoint?type=account_info&action=get_main_info&JsHttpRequest=1-xml", authHeaders, client)
+                    }.getOrDefault("")
+                    val accMap = parseJsObjectMap(accBody)
+
+                    val expDate = extractExpiryDate(accMap, profMap)
+                    val createdAt = (accMap?.get("created") ?: profMap?.get("created"))
+                        ?.toString()?.trim()?.takeUnless { it.equals("null", true) }.orEmpty()
+                    val blocked = isProfileBlocked(profMap)
+                    val accountStatus = when {
+                        blocked -> "Blocked"
+                        isDateClearlyExpired(expDate) -> "Expired"
+                        else -> "Active"
                     }
-                    var expDate = ""
-                    var createdAt = ""
-                    runCatching {
-                        val accJson = JSONObject(getJson("$endpoint?type=account_info&action=get_main_info&JsHttpRequest=1-xml", authHeaders, client))
-                        val js = accJson.optJSONObject("js")
-                        expDate = js?.optString("phone", "").orEmpty().ifBlank { js?.optString("end_date", "").orEmpty() }
-                        createdAt = js?.optString("created", "").orEmpty()
-                    }
+                    val maxConn = (profMap?.get("max_connections") ?: accMap?.get("max_connections"))
+                        ?.toString()?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+
                     val session = StalkerSession(
                         portalEndpoint = endpoint,
                         token = token,
@@ -154,7 +252,10 @@ object StalkerClient {
                         profile = profile,
                         expDate = expDate,
                         createdAt = createdAt,
-                        headers = authHeaders
+                        headers = authHeaders,
+                        accountStatus = accountStatus,
+                        maxConnections = maxConn,
+                        activeConnections = 0
                     )
                     sessionCache["$endpoint|$mac"] = session
                     return@withContext session
@@ -167,7 +268,7 @@ object StalkerClient {
     }
 
     /**
-     * Rich 8-state MAG account verification used by Bulk MAG scanning.
+     * Rich 8-state MAG account verification used by Bulk MAG scanning and DNS self-heal.
      * Classifies VALID / PROBABLE / UNVERIFIED / EXPIRED / BLOCKED / PROTECTED / NO_PORTAL / ERROR,
      * collects Live/VOD/Series category previews, and optionally resolves 1 sample live URL for FrameProbe.
      */
@@ -178,7 +279,8 @@ object StalkerClient {
         client: OkHttpClient = HttpClients.probeClient,
         rateGate: MagHostRateGate? = null,
         fetchCategoryPreview: Boolean = true,
-        resolveSampleLiveUrl: Boolean = false
+        resolveSampleLiveUrl: Boolean = false,
+        customUserAgent: String = ""
     ): MagVerifyOutcome = withContext(Dispatchers.IO) {
         val mac = macInput.trim().uppercase()
         rateGate?.protectionFor(endpoint)?.let { prot ->
@@ -196,7 +298,7 @@ object StalkerClient {
         var lastError = ""
         for (profile in profiles) {
             rateGate?.awaitPermit(endpoint)
-            val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile)
+            val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile, customUserAgent)
             val hsUrl = "$endpoint?type=stb&action=handshake&token=&JsHttpRequest=1-xml"
             val hsResp = fetchRawWithProtection(hsUrl, baseHeaders, client, rateGate)
             if (hsResp.protection != null) {
@@ -231,7 +333,7 @@ object StalkerClient {
                 continue
             }
 
-            val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile)
+            val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile, customUserAgent)
             rateGate?.awaitPermit(endpoint)
             val profResp = fetchRawWithProtection(
                 "$endpoint?type=stb&action=get_profile&hd=1&ver=ImageDescription&num_banks=2&stb_type=$profile&JsHttpRequest=1-xml",
@@ -249,12 +351,9 @@ object StalkerClient {
                     detail = profResp.protection.detail
                 )
             }
-            val profJs = runCatching { JSONObject(profResp.body).optJSONObject("js") }.getOrNull()
-            val profId = profJs?.optString("id", "").orEmpty()
-            val blocked = profJs?.optInt("blocked", 0) == 1 ||
-                profJs?.optString("blocked", "") == "1" ||
-                profResp.body.contains("\"status\":0", true)
-            if (blocked) {
+            val profMap = parseJsObjectMap(profResp.body)
+            val profId = profMap?.get("id")?.toString()?.trim()?.takeUnless { it.equals("null", true) }.orEmpty()
+            if (isProfileBlocked(profMap)) {
                 return@withContext MagVerifyOutcome(
                     status = MagAccountStatus.BLOCKED,
                     endpoint = endpoint,
@@ -271,11 +370,8 @@ object StalkerClient {
                 client,
                 rateGate
             )
-            val accJs = runCatching { JSONObject(accResp.body).optJSONObject("js") }.getOrNull()
-            val expDate = accJs?.optString("phone", "").orEmpty()
-                .ifBlank { accJs?.optString("end_date", "").orEmpty() }
-                .ifBlank { profJs?.optString("expire_billing_date", "").orEmpty() }
-                .trim()
+            val accMap = parseJsObjectMap(accResp.body)
+            val expDate = extractExpiryDate(accMap, profMap)
 
             if (isDateClearlyExpired(expDate)) {
                 return@withContext MagVerifyOutcome(
@@ -357,6 +453,44 @@ object StalkerClient {
         )
     }
 
+    /**
+     * Lightweight single-page (`p=1`) parallel count query for Stalker/MAG discovery cards.
+     * Reads `js.total_items` for Live (`itv`), Movies (`vod`), and Series (`series`) in ~1s.
+     */
+    suspend fun fetchQuickCatalogCounts(
+        session: StalkerSession,
+        customUserAgent: String = "",
+        timeoutMs: Long = 6_500L
+    ): Triple<Int?, Int?, Int?> = coroutineScope {
+        val headers = buildStalkerHeaders(
+            portalEndpoint = session.portalEndpoint,
+            mac = session.mac,
+            token = session.token,
+            profile = session.profile,
+            customUserAgent = customUserAgent
+        )
+        val client = HttpClients.probeClient.newBuilder()
+            .connectTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+
+        suspend fun queryTotal(type: String): Int? = withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${session.portalEndpoint}?type=$type&action=get_ordered_list&p=1&JsHttpRequest=1-xml"
+                val resp = fetchRawWithProtection(url, headers, client, null)
+                if (resp.httpCode !in 200..299 || resp.body.isBlank()) return@runCatching null
+                val js = JSONObject(resp.body).optJSONObject("js") ?: return@runCatching null
+                val total = js.optInt("total_items", -1)
+                if (total >= 0) total else js.optJSONArray("data")?.length()
+            }.getOrNull()
+        }
+
+        val liveDef = async { queryTotal("itv") }
+        val vodDef = async { queryTotal("vod") }
+        val seriesDef = async { queryTotal("series") }
+        Triple(liveDef.await(), vodDef.await(), seriesDef.await())
+    }
+
     private data class RawFetchResult(
         val httpCode: Int = 0,
         val body: String = "",
@@ -393,30 +527,23 @@ object StalkerClient {
     }
 
     private fun isDateClearlyExpired(raw: String): Boolean {
-        if (raw.isBlank()) return false
-        val cleaned = raw.trim()
-        // Parse YYYY-MM-DD or Unix epoch seconds
-        val epoch = cleaned.toLongOrNull()
-        if (epoch != null && epoch > 1_000_000_000L) {
-            return epoch * 1000L < System.currentTimeMillis()
-        }
-        val isoMatch = Regex("""(\d{4})-(\d{2})-(\d{2})""").find(cleaned)
-        if (isoMatch != null) {
-            val y = isoMatch.groupValues[1].toIntOrNull() ?: return false
-            val m = isoMatch.groupValues[2].toIntOrNull() ?: return false
-            val d = isoMatch.groupValues[3].toIntOrNull() ?: return false
-            val cal = java.util.Calendar.getInstance()
-            cal.set(y, (m - 1).coerceIn(0, 11), d.coerceIn(1, 31), 23, 59, 59)
-            return cal.timeInMillis < System.currentTimeMillis()
-        }
-        return false
+        val ms = PlaylistExpiry.parseMs(raw) ?: return false
+        return ms < System.currentTimeMillis()
     }
 
     suspend fun getOrCreateSession(playlist: PlaylistEntity): StalkerSession {
         val endpoint = playlist.stalkerResolvedPortal.ifBlank { playlist.stalkerPortal }
         val mac = playlist.stalkerMac.uppercase()
         sessionCache["$endpoint|$mac"]?.let { return it }
-        return handshake(endpoint, mac, playlist.stalkerProfile.ifBlank { "MAG254" })
+        val customUa = HttpClients.parseHeadersMap(playlist.customHeadersJson)
+            .entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            ?: ServerCodeBinding.fromJson(playlist.serverCodeSourcesJson)?.effectiveUserAgent().orEmpty()
+        return handshake(
+            portalInput = endpoint,
+            macInput = mac,
+            preferredProfile = playlist.stalkerProfile.ifBlank { "MAG254" },
+            customUserAgent = customUa
+        )
     }
 
     /**

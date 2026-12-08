@@ -579,7 +579,8 @@ fun AddPlaylistScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        "Birleştirilecek DNS sayısı: ${grp.mergedHostsPreview.size} • Tasarruf: ~${grp.estimatedRowsSaved} katalog satırı",
+                                        "Birleştirilecek DNS sayısı: ${grp.mergedHostsPreview.size} • Tasarruf: ~${grp.estimatedRowsSaved} katalog satırı" +
+                                            if (grp.serverCodeSourceCount > 0) " • Sunucu kodu kaynağı: ${grp.serverCodeSourceCount} panel" else "",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.textSecondary
                                     )
@@ -596,6 +597,7 @@ fun AddPlaylistScreen(
                     }
 
                     items(playlists, key = { it.id }) { pl ->
+                        val sourceUi = playlistSourceUi(pl.source, palette)
                         Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(12.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -605,7 +607,7 @@ fun AddPlaylistScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(pl.name, style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
                                     Text(
-                                        "${pl.source.uppercase()} • ${pl.liveCount} Canlı • ${pl.vodCount} Film • ${pl.seriesCount} Dizi",
+                                        "${sourceUi.label} • ${pl.liveCount} Canlı • ${pl.vodCount} Film • ${pl.seriesCount} Dizi",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.textSecondary
                                     )

@@ -4,10 +4,12 @@ import android.content.Context
 import android.os.Environment
 import com.example.data.diagnostics.FlightRecorder
 import com.example.data.net.HttpClients
+import com.example.player.timeshift.LiveTimeshiftManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,10 +19,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class RecordingState(
     val isRecording: Boolean = false,
@@ -32,10 +36,62 @@ data class RecordingState(
 )
 
 /**
+ * Pure-JVM testable sequential TS segment tee writer (H4).
+ * Drains queued segment files into a single `.ts` output file and closes cleanly on [finish]
+ * without cancelling in-flight writes.
+ */
+class TimeshiftTeeWriter(
+    private val outputFile: File,
+    scope: CoroutineScope,
+    private val onBytesWritten: (Long) -> Unit = {},
+    private val onError: (Throwable) -> Unit = {}
+) {
+    private val active = AtomicBoolean(true)
+    private val queue = Channel<File>(Channel.UNLIMITED)
+    val job: Job = scope.launch(Dispatchers.IO) {
+        try {
+            outputFile.parentFile?.mkdirs()
+            FileOutputStream(outputFile, false).use { out ->
+                val buf = ByteArray(32 * 1024)
+                var total = 0L
+                for (seg in queue) {
+                    if (!seg.exists()) continue
+                    FileInputStream(seg).use { fis ->
+                        while (true) {
+                            val read = fis.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            total += read
+                        }
+                    }
+                    out.flush()
+                    onBytesWritten(total)
+                }
+            }
+        } catch (t: Throwable) {
+            onError(t)
+        }
+    }
+
+    fun offer(segmentFile: File) {
+        if (active.get()) {
+            queue.trySend(segmentFile)
+        }
+    }
+
+    fun finish() {
+        if (active.compareAndSet(true, false)) {
+            queue.close()
+        }
+    }
+}
+
+/**
  * Live IPTV stream recorder storing MPEG-TS recordings into app-private Movies/recordings/.
- * Supports two backends:
+ * Supports three backends:
  * 1. LibMPV native `stream-record` (zero extra network connection when MPV is active)
- * 2. OkHttp direct stream capture (when Media3 is active)
+ * 2. Timeshift segment Tee capture (zero extra network connection on 1-connection accounts when Media3 is active)
+ * 3. OkHttp direct stream capture (when Media3 is active AND account allows >= 2 connections)
  */
 class LiveStreamRecorder(
     private val context: Context,
@@ -48,6 +104,7 @@ class LiveStreamRecorder(
     private var recordJob: Job? = null
     private var timerJob: Job? = null
     private var mpvStopHook: (() -> Unit)? = null
+    private var teeStopHook: (() -> Unit)? = null
 
     private fun recordingsDir(): File {
         val base = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
@@ -80,6 +137,45 @@ class LiveStreamRecorder(
         )
         startTimer(file)
         flightRecorder.log("recorder", "REC_START_MPV", "Canlı kayıt başladı: ${file.name}")
+    }
+
+    /**
+     * Zero-extra-connection recording mode (H4): tees completed 3-second MPEG-TS segments
+     * from [LiveTimeshiftManager] into the output recording file without opening a second IPTV socket.
+     */
+    fun startTimeshiftTeeRecording(
+        channelTitle: String,
+        timeshift: LiveTimeshiftManager
+    ) {
+        stop()
+        val file = buildOutputFile(channelTitle)
+        val writer = TimeshiftTeeWriter(
+            outputFile = file,
+            scope = scope,
+            onBytesWritten = { total -> _state.update { it.copy(bytesWritten = total) } },
+            onError = { t ->
+                _state.update {
+                    it.copy(
+                        isRecording = false,
+                        error = "Timeshift kayıt hatası: ${t.message}"
+                    )
+                }
+                timerJob?.cancel()
+            }
+        )
+        timeshift.onSegmentClosed = { seg -> writer.offer(seg) }
+        teeStopHook = {
+            timeshift.onSegmentClosed = null
+            writer.finish()
+        }
+        recordJob = writer.job
+        _state.value = RecordingState(
+            isRecording = true,
+            elapsedSeconds = 0,
+            activeFilePath = file.absolutePath
+        )
+        startTimer(file)
+        flightRecorder.log("recorder", "REC_START_TEE", "Tek bağlantılı Timeshift kaydı başladı: ${file.name}")
     }
 
     fun startDirectRecording(
@@ -150,7 +246,13 @@ class LiveStreamRecorder(
         val activePath = _state.value.activeFilePath
         mpvStopHook?.invoke()
         mpvStopHook = null
-        recordJob?.cancel()
+        val wasTee = teeStopHook != null
+        teeStopHook?.invoke()
+        teeStopHook = null
+        // For Timeshift tee mode, let the closed channel drain pending segments gracefully instead of cancelling mid-write
+        if (!wasTee) {
+            recordJob?.cancel()
+        }
         recordJob = null
         timerJob?.cancel()
         timerJob = null

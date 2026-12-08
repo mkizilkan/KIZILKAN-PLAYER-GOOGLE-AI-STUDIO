@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -120,17 +120,17 @@ object RemoteKeyDispatcher {
 }
 
 /**
- * Three-layer high-visibility TV Box focus modifier:
- * 1) Crisp 2.5dp accent border ring
+ * High-visibility ELITE-style TV Box focus modifier:
+ * 1) Crisp 4dp accent/white border ring + 18dp focusRing glow shadow
  * 2) Soft brand glow fill
- * 3) Subtle non-clipping spring scale (cards only)
- * Works seamlessly for BOTH D-pad focus and touch taps.
+ * 3) Spring scale (1.06f default; pass 1.0f for tight list rows to avoid clipping)
+ * Uses a single clickable/combinedClickable focus target (no duplicate trailing focusable).
  */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tvFocusSurface(
     selected: Boolean = false,
-    scaleOnFocus: Float = 1.0f,
-    shape: Shape = RoundedCornerShape(10.dp),
+    scaleOnFocus: Float = 1.06f,
+    shape: Shape = RoundedCornerShape(12.dp),
     baseBackground: Color = Color.Transparent,
     onFocused: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
@@ -154,10 +154,22 @@ fun Modifier.tvFocusSurface(
         selected -> palette.primary.copy(alpha = 0.65f)
         else -> Color.Transparent
     }
-    val borderWidth = if (isFocused) 2.5.dp else if (selected) 1.dp else 0.dp
+    val borderWidth = if (isFocused) 4.dp else if (selected) 1.dp else 0.dp
 
     this
         .scale(scale)
+        .then(
+            if (isFocused) {
+                Modifier.shadow(
+                    elevation = 18.dp,
+                    shape = shape,
+                    ambientColor = palette.focusRing,
+                    spotColor = palette.focusRing
+                )
+            } else {
+                Modifier
+            }
+        )
         .clip(shape)
         .background(bgColor, shape)
         .then(if (borderWidth > 0.dp) Modifier.border(borderWidth, borderColor, shape) else Modifier)
@@ -176,5 +188,4 @@ fun Modifier.tvFocusSurface(
                 Modifier.clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             }
         )
-        .focusable(interactionSource = interactionSource)
 }

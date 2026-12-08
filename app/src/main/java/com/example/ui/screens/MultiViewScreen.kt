@@ -1,9 +1,9 @@
 package com.example.ui.screens
 
-import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -324,7 +324,7 @@ private fun MultiViewTile(
                     .setLoadControl(loadControl)
                     .build()
                     .apply {
-                        setMediaItem(MediaItem.fromUri(Uri.parse(data.resolvedUrl)))
+                        setMediaItem(MediaItem.fromUri(data.resolvedUrl.toUri()))
                         playWhenReady = true
                         repeatMode = Player.REPEAT_MODE_OFF
                         prepare()

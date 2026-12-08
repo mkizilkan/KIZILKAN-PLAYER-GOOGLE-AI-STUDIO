@@ -47,6 +47,9 @@ class LiveTimeshiftManager(private val context: Context) {
     @Volatile var localPlaylistUrl: String? = null
         private set
 
+    /** Optional hook invoked right after a completed TS segment closes (used by LiveStreamRecorder tee mode). */
+    @Volatile var onSegmentClosed: ((File) -> Unit)? = null
+
     fun bufferedSeconds(): Int = (segments.size * targetDurationSec)
     fun isRunning(): Boolean = running.get()
 
@@ -116,6 +119,7 @@ class LiveTimeshiftManager(private val context: Context) {
                                     val seq = nextSeq.getAndIncrement()
                                     segments[seq] = currentFile
                                     segmentDurations[seq] = (elapsedMs / 1000.0).coerceIn(1.0, 10.0)
+                                    runCatching { onSegmentClosed?.invoke(currentFile) }
                                     pruneOldSegments(seq)
 
                                     if (!readyNotified) {

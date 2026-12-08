@@ -6,24 +6,29 @@ import com.example.data.db.LibraryStateEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.diagnostics.FlightRecorder
 import com.example.data.net.HttpClients
+import java.util.Locale
 
 data class DuplicateAccountGroup(
     val identityKey: String,
     val primary: PlaylistEntity,
     val duplicates: List<PlaylistEntity>,
     val mergedHostsPreview: List<String>,
-    val estimatedRowsSaved: Int
+    val estimatedRowsSaved: Int,
+    val serverCodeSourceCount: Int = 0
 )
 
 data class MergeExecutionResult(
     val primaryPlaylistId: String,
     val mergedDuplicateCount: Int,
     val totalBackupHosts: Int,
-    val migratedLibraryRows: Int
+    val migratedLibraryRows: Int,
+    val mergedServerCodeSources: Int = 0
 )
 
 /**
  * Duplicate IPTV account detection and safe merging.
+ * - H1: Preserves and merges structured ServerCodeBinding JSON objects across all members.
+ * - H6: Preserves case sensitivity on Xtream usernames (never lowercases username).
  * Strictly matches identity via credentials (user+pass or MAC) + account expiry/creation dates
  * (expDate + createdAtRaw). Never groups solely by panel name.
  */
@@ -32,26 +37,8 @@ class AccountMergeManager(
     private val flightRecorder: FlightRecorder
 ) {
 
-    fun computeIdentityKey(pl: PlaylistEntity): String? {
-        val exp = pl.expDate.trim()
-        val created = pl.createdAtRaw.trim()
-        if (exp.isEmpty() && created.isEmpty()) return null
-
-        return when (pl.source) {
-            "xtream" -> {
-                val u = pl.username.trim().lowercase()
-                val p = pl.password.trim()
-                if (u.isEmpty() || p.isEmpty()) null
-                else "xtream|$u|$p|$exp|$created"
-            }
-            "stalker" -> {
-                val mac = pl.stalkerMac.trim().uppercase()
-                if (mac.isEmpty()) null
-                else "stalker|$mac|$exp|$created"
-            }
-            else -> null
-        }
-    }
+    fun computeIdentityKey(pl: PlaylistEntity): String? =
+        Companion.computeIdentityKey(pl)
 
     suspend fun findDuplicateGroups(): List<DuplicateAccountGroup> {
         val all = db.playlistDao().getAll()
@@ -66,12 +53,14 @@ class AccountMergeManager(
             val dups = sorted.drop(1)
             val allHosts = collectDistinctHosts(members)
             val savedRows = dups.sumOf { it.liveCount + it.vodCount + it.seriesCount }
+            val mergedBinding = mergeServerCodeBindings(primary, dups)
             DuplicateAccountGroup(
                 identityKey = key,
                 primary = primary,
                 duplicates = dups,
                 mergedHostsPreview = allHosts,
-                estimatedRowsSaved = savedRows
+                estimatedRowsSaved = savedRows,
+                serverCodeSourceCount = mergedBinding?.sources?.size ?: 0
             )
         }
     }
@@ -96,16 +85,14 @@ class AccountMergeManager(
         val mergedBackupHosts = collectDistinctHosts(allMembers)
             .filter { HttpClients.canonicalEndpointKey(it) != primaryHost }
 
-        val mergedServerCodes = allMembers
-            .flatMap { HttpClients.parseStringList(it.serverCodeSourcesJson) }
-            .distinct()
+        val mergedBinding = mergeServerCodeBindings(primary, duplicates)
 
         var migratedRows = 0
 
         db.withTransaction {
             val updatedPrimary = primary.copy(
                 backupHostsJson = HttpClients.encodeStringList(mergedBackupHosts),
-                serverCodeSourcesJson = HttpClients.encodeStringList(mergedServerCodes),
+                serverCodeSourcesJson = mergedBinding?.toJson() ?: primary.serverCodeSourcesJson,
                 lastUpdatedAt = System.currentTimeMillis()
             )
             db.playlistDao().upsert(updatedPrimary)
@@ -157,19 +144,86 @@ class AccountMergeManager(
             }
         }
 
+        val sourceCount = mergedBinding?.sources?.size ?: 0
         flightRecorder.log(
             category = "account",
             eventName = "DUPLICATE_MERGE_OK",
-            message = "${duplicates.size} kopya hesap birleştirildi (${mergedBackupHosts.size} yedek DNS, $migratedRows kütüphane kaydı aktarıldı).",
-            details = mapOf("primaryId" to primary.id, "mergedCount" to duplicates.size)
+            message = "${duplicates.size} kopya hesap birleştirildi (${mergedBackupHosts.size} yedek DNS, $sourceCount sunucu kodu kaynağı, $migratedRows kütüphane kaydı aktarıldı).",
+            details = mapOf(
+                "primaryId" to primary.id,
+                "mergedCount" to duplicates.size,
+                "serverCodeSources" to sourceCount
+            )
         )
 
         return MergeExecutionResult(
             primaryPlaylistId = primary.id,
             mergedDuplicateCount = duplicates.size,
             totalBackupHosts = mergedBackupHosts.size,
-            migratedLibraryRows = migratedRows
+            migratedLibraryRows = migratedRows,
+            mergedServerCodeSources = sourceCount
         )
+    }
+
+    /**
+     * Merges a newly entered DNS host (and optional ServerCodeBinding) into an existing playlist
+     * as a backup DNS without creating a duplicate playlist row.
+     */
+    suspend fun appendBackupDnsToExisting(
+        existingId: String,
+        newHost: String,
+        newBinding: ServerCodeBinding? = null
+    ): PlaylistEntity {
+        val existing = db.playlistDao().getById(existingId)
+            ?: throw IllegalArgumentException("Mevcut liste bulunamadı.")
+        val cleanNew = HttpClients.normalizeBaseUrl(newHost)
+        val primaryKey = HttpClients.canonicalEndpointKey(
+            if (existing.source == "stalker") existing.stalkerPortal else existing.url
+        )
+        val currentBackups = HttpClients.parseStringList(existing.backupHostsJson)
+        val nextBackups = (currentBackups + listOfNotNull(cleanNew.takeIf {
+            it.isNotBlank() && HttpClients.canonicalEndpointKey(it) != primaryKey
+        })).distinctBy { HttpClients.canonicalEndpointKey(it) }
+
+        val mergedBinding = if (newBinding != null) {
+            val synthetic = existing.copy(id = "tmp_new_binding", serverCodeSourcesJson = newBinding.toJson())
+            mergeServerCodeBindings(existing, listOf(synthetic))
+        } else {
+            ServerCodeBinding.fromJson(existing.serverCodeSourcesJson)
+        }
+
+        val updated = existing.copy(
+            backupHostsJson = HttpClients.encodeStringList(nextBackups),
+            serverCodeSourcesJson = mergedBinding?.toJson() ?: existing.serverCodeSourcesJson,
+            lastUpdatedAt = System.currentTimeMillis()
+        )
+        db.playlistDao().upsert(updated)
+        flightRecorder.log(
+            category = "account",
+            eventName = "BACKUP_DNS_APPENDED",
+            message = "${existing.name} hesabına yedek DNS eklendi (toplam ${nextBackups.size} yedek).",
+            details = mapOf("playlistId" to existing.id, "backupCount" to nextBackups.size)
+        )
+        return updated
+    }
+
+    suspend fun findDuplicateCandidateForAdd(
+        source: String,
+        newHost: String,
+        username: String = "",
+        password: String = "",
+        mac: String = ""
+    ): PlaylistEntity? {
+        val all = db.playlistDao().getAll()
+        val match = Companion.findDuplicateCandidateForAdd(
+            existingPlaylists = all,
+            source = source,
+            username = username,
+            password = password,
+            mac = mac
+        ) ?: return null
+        // Even if same or different DNS, warn user so they can append as backup DNS or add separately
+        return match
     }
 
     private fun collectDistinctHosts(members: List<PlaylistEntity>): List<String> {
@@ -184,5 +238,126 @@ class AccountMergeManager(
             }
         }
         return seen.values.toList()
+    }
+
+    companion object {
+        fun computeIdentityKey(pl: PlaylistEntity): String? {
+            val exp = pl.expDate.trim()
+            val created = pl.createdAtRaw.trim()
+            if (exp.isEmpty() && created.isEmpty()) return null
+
+            return when (pl.source) {
+                "xtream" -> {
+                    // H6: Xtream usernames are case-sensitive on most panels. Never lowercase.
+                    val u = pl.username.trim()
+                    val p = pl.password.trim()
+                    if (u.isEmpty() || p.isEmpty()) null
+                    else "xtream|$u|$p|$exp|$created"
+                }
+                "stalker" -> {
+                    val mac = pl.stalkerMac.trim().uppercase(Locale.ROOT)
+                    if (mac.isEmpty()) null
+                    else "stalker|$mac|$exp|$created"
+                }
+                else -> null
+            }
+        }
+
+        /**
+         * Finds an existing playlist matching the same Xtream (case-sensitive user + pass)
+         * or MAG (uppercase MAC) credentials regardless of DNS host.
+         */
+        fun findDuplicateCandidateForAdd(
+            existingPlaylists: List<PlaylistEntity>,
+            source: String,
+            username: String = "",
+            password: String = "",
+            mac: String = ""
+        ): PlaylistEntity? {
+            return when (source) {
+                "xtream" -> {
+                    val u = username.trim()
+                    val p = password.trim()
+                    if (u.isEmpty() || p.isEmpty()) null
+                    else existingPlaylists.firstOrNull {
+                        it.source == "xtream" && it.username.trim() == u && it.password.trim() == p
+                    }
+                }
+                "stalker" -> {
+                    val m = mac.trim().uppercase(Locale.ROOT)
+                    if (m.isEmpty()) null
+                    else existingPlaylists.firstOrNull {
+                        it.source == "stalker" && it.stalkerMac.trim().uppercase(Locale.ROOT) == m
+                    }
+                }
+                else -> null
+            }
+        }
+
+        private fun originKey(o: PanelOrigin): String =
+            listOf(
+                HttpClients.canonicalEndpointKey(o.baseUrl),
+                o.panelName.trim().lowercase(Locale.ROOT),
+                o.realCode?.trim().orEmpty()
+            ).joinToString("|")
+
+        /**
+         * H1: Merges ServerCodeBinding JSON objects across primary and duplicate playlists.
+         * - Seed: primary's binding (or first valid binding).
+         * - sources: deduplicated union by (baseUrl|panelName|realCode), merging hosts & preserving userAgent.
+         * - Legacy bindings without sources derive a PanelOrigin from codeSource + panelName.
+         * - validatedHosts & selectedHosts: order-preserving distinct union.
+         * - autoResolve = true, allowDirectoryAlternatives = true.
+         * Returns null if NO member has a valid binding.
+         */
+        fun mergeServerCodeBindings(primary: PlaylistEntity, others: List<PlaylistEntity>): ServerCodeBinding? {
+            val members = listOf(primary) + others
+            val bindings = members.mapNotNull { ServerCodeBinding.fromJson(it.serverCodeSourcesJson) }
+            if (bindings.isEmpty()) return null
+            val seed = ServerCodeBinding.fromJson(primary.serverCodeSourcesJson) ?: bindings.first()
+
+            val origins = LinkedHashMap<String, PanelOrigin>()
+            for (b in bindings) {
+                val list = b.sources.ifEmpty {
+                    if (b.codeSource.isNotBlank() && b.panelName.isNotBlank()) {
+                        listOf(
+                            PanelOrigin(
+                                source = if (b.codeSource.contains("masteriptv", ignoreCase = true)) {
+                                    DirectorySource.MASTERIPTV
+                                } else {
+                                    DirectorySource.SPLAYER
+                                },
+                                baseUrl = b.codeSource,
+                                panelName = b.panelName,
+                                realCode = b.code.takeIf { it.isNotBlank() },
+                                hosts = emptyList(),
+                                userAgent = b.userAgent
+                            )
+                        )
+                    } else emptyList()
+                }
+                for (o in list) {
+                    val k = originKey(o)
+                    val prev = origins[k]
+                    origins[k] = if (prev == null) {
+                        o
+                    } else {
+                        prev.copy(
+                            hosts = (prev.hosts + o.hosts).distinct(),
+                            userAgent = prev.userAgent.ifBlank { o.userAgent }
+                        )
+                    }
+                }
+            }
+            val mergedUa = bindings.firstNotNullOfOrNull { it.userAgent.takeIf { ua -> ua.isNotBlank() } }.orEmpty()
+            return seed.copy(
+                sources = origins.values.toList(),
+                validatedHosts = bindings.flatMap { it.validatedHosts }.distinct(),
+                selectedHosts = bindings.flatMap { it.selectedHosts }.distinct(),
+                autoResolve = true,
+                allowDirectoryAlternatives = true,
+                userAgent = seed.userAgent.ifBlank { mergedUa }
+            )
+        }
     }
 }

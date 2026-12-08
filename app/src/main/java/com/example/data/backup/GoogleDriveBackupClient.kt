@@ -2,10 +2,14 @@ package com.example.data.backup
 
 import android.app.Activity
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import com.example.data.net.HttpClients
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -15,6 +19,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
 import kotlin.coroutines.resume
 
 data class DriveBackupFile(
@@ -27,7 +32,11 @@ data class DriveBackupFile(
 sealed interface DriveAuthOutcome {
     data class Authorized(val accessToken: String) : DriveAuthOutcome
     data class NeedsResolution(val pendingIntent: PendingIntent) : DriveAuthOutcome
-    data class Failed(val message: String) : DriveAuthOutcome
+    data class Failed(
+        val message: String,
+        val statusCode: Int? = null,
+        val signingSha1: String = ""
+    ) : DriveAuthOutcome
 }
 
 /**
@@ -45,6 +54,23 @@ object GoogleDriveBackupClient {
         AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
             .build()
+
+    @Suppress("DEPRECATION")
+    fun readAppSigningSha1(context: Context): String = runCatching {
+        val pm = context.packageManager
+        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val pi = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val info = pi.signingInfo
+            val sigs = if (info?.hasMultipleSigners() == true) info.apkContentsSigners else info?.signingCertificateHistory
+            sigs?.firstOrNull()?.toByteArray()
+        } else {
+            val pi = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            pi.signatures?.firstOrNull()?.toByteArray()
+        }
+        if (certBytes == null) return@runCatching ""
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { "%02X".format(it) }
+    }.getOrDefault("")
 
     suspend fun authorize(activity: Activity): DriveAuthOutcome =
         suspendCancellableCoroutine { cont ->
@@ -66,18 +92,29 @@ object GoogleDriveBackupClient {
                     }
                     .addOnFailureListener { e ->
                         if (cont.isActive) {
-                            cont.resume(
-                                DriveAuthOutcome.Failed(
-                                    e.localizedMessage ?: "Google Drive yetkilendirmesi başlatılamadı."
-                                )
-                            )
+                            val code = (e as? ApiException)?.statusCode
+                            val sha1 = readAppSigningSha1(activity)
+                            val detailMsg = if (code == 10 || e.message?.contains("DEVELOPER_ERROR", true) == true) {
+                                "Bu derlemenin imza parmak izi Google Cloud'da kayıtlı değil (SHA-1: ${sha1.ifBlank { "okunamadı" }})."
+                            } else {
+                                buildString {
+                                    append(e.localizedMessage ?: "Google Drive yetkilendirmesi başlatılamadı.")
+                                    if (code != null) append(" (Kod: $code)")
+                                    if (sha1.isNotBlank()) append(" · SHA-1: $sha1")
+                                }
+                            }
+                            cont.resume(DriveAuthOutcome.Failed(detailMsg, statusCode = code, signingSha1 = sha1))
                         }
                     }
             }.onFailure { e ->
                 if (cont.isActive) {
+                    val code = (e as? ApiException)?.statusCode
+                    val sha1 = readAppSigningSha1(activity)
                     cont.resume(
                         DriveAuthOutcome.Failed(
-                            e.localizedMessage ?: "Bu cihazda Google Play Hizmetleri bulunamadı."
+                            e.localizedMessage ?: "Bu cihazda Google Play Hizmetleri bulunamadı.",
+                            statusCode = code,
+                            signingSha1 = sha1
                         )
                     )
                 }

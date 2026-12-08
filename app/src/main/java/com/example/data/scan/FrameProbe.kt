@@ -1,7 +1,9 @@
 package com.example.data.scan
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -117,7 +119,12 @@ object FrameProbe {
                         .build()
                     player = exo
 
-                    val st = SurfaceTexture(false).apply { setDefaultBufferSize(640, 360) }
+                    @SuppressLint("Recycle")
+                    val st = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        SurfaceTexture(false)
+                    } else {
+                        SurfaceTexture(0)
+                    }).apply { setDefaultBufferSize(640, 360) }
                     val surf = Surface(st)
                     texture = st
                     surface = surf

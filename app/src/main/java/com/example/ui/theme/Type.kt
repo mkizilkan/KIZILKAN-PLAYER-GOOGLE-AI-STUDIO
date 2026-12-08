@@ -2,31 +2,23 @@ package com.example.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import com.example.R
 
-val OutfitFontFamily = FontFamily(
-    Font(R.font.outfit, FontWeight.Normal),
-    Font(R.font.outfit, FontWeight.Medium),
-    Font(R.font.outfit, FontWeight.SemiBold),
-    Font(R.font.outfit, FontWeight.Bold)
-)
-
-val PlusJakartaFontFamily = FontFamily(
-    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
-    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
-    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
-    Font(R.font.plus_jakarta_sans, FontWeight.Bold)
-)
-
-val JetBrainsMonoFontFamily = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal),
-    Font(R.font.jetbrains_mono, FontWeight.Medium),
-    Font(R.font.jetbrains_mono, FontWeight.Bold)
-)
+/*
+ * Yazı tipi düzeltmesi.
+ * Önceki sürümdeki outfit.ttf / plus_jakarta_sans.ttf / jetbrains_mono.ttf dosyaları kırpılmış
+ * (yalnız temel Latin) kopyalardı: ğ Ğ ş Ş İ harfleri YOKTU ve outfit.ttf aslında "Outfit Thin"
+ * (en ince) idi. Android eksik harfi başka fonttan çizdiği için "Değiştir", "Şifre", "İptal"
+ * gibi kelimelerde harfler karışık görünüyordu; kalın başlıklar sahte kalınlaştırılıyordu.
+ *
+ * ELITE gibi sistem fontu (Roboto / cihazın fontu) kullanılır: tüm Türkçe harfler + gerçek
+ * kalınlıklar + APK'da ek dosya yok. Eski adlar korunur ki başka dosyalar kırılmasın.
+ */
+val OutfitFontFamily: FontFamily = FontFamily.Default
+val PlusJakartaFontFamily: FontFamily = FontFamily.Default
+val JetBrainsMonoFontFamily: FontFamily = FontFamily.Monospace
 
 fun buildKizilkanTypography(isTv: Boolean): Typography {
     val scale = if (isTv) 1.12f else 1.0f

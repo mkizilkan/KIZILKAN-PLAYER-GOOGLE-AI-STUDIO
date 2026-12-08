@@ -938,6 +938,14 @@ private fun SecondaryMultiViewPane(
 
 @Composable
 fun CastRouteButtonView(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val hasGms = remember(context) {
+        runCatching {
+            com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
+        }.getOrDefault(false)
+    }
+    if (!hasGms) return
     AndroidView(
         factory = { ctx ->
             MediaRouteButton(ctx).apply {
@@ -995,5 +1003,9 @@ private fun formatDuration(ms: Long): String {
     val h = totalSec / 3600
     val m = (totalSec % 3600) / 60
     val s = totalSec % 60
-    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    return if (h > 0) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    }
 }

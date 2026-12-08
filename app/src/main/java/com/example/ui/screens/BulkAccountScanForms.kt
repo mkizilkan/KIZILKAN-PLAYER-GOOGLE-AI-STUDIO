@@ -594,7 +594,7 @@ fun BulkMagScanForm(
                     val checked = r.id in state.selectedResultIds
                     val badgeColor = when (r.status) {
                         MagAccountStatus.VALID -> palette.success
-                        MagAccountStatus.PROBABLE, MagAccountStatus.UNVERIFIED -> palette.secondary
+                        MagAccountStatus.PROBABLE, MagAccountStatus.UNVERIFIED -> palette.warning
                         MagAccountStatus.PROTECTED -> palette.primary
                         else -> palette.danger
                     }

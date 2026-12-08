@@ -70,7 +70,7 @@ fun OneTimeRecoveryCodeDialog(
         onDismissRequest = { /* Mandatory acknowledgement before closing */ },
         containerColor = palette.surface,
         icon = {
-            Icon(Icons.Default.Warning, contentDescription = null, tint = palette.secondary, modifier = Modifier.size(32.dp))
+            Icon(Icons.Default.Warning, contentDescription = null, tint = palette.warning, modifier = Modifier.size(32.dp))
         },
         title = {
             Text(
@@ -89,7 +89,7 @@ fun OneTimeRecoveryCodeDialog(
                 )
                 Surface(
                     color = palette.surfaceElevated,
-                    border = BorderStroke(1.5.dp, palette.secondary),
+                    border = BorderStroke(1.5.dp, palette.warning),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {

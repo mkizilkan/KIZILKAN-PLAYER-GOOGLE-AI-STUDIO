@@ -16,8 +16,9 @@ android {
     applicationId = "com.aistudio.kizilkanplayer.kzpltr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+    versionCode = ciRun ?: 1
+    versionName = if (ciRun != null) "1.0.$ciRun" else "1.0-local"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -90,6 +91,11 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+  arg("room.generateKotlin", "true")
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.

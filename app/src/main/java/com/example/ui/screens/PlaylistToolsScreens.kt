@@ -1,10 +1,16 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -13,10 +19,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CheckCircle
@@ -24,45 +35,69 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.VerticalAlignBottom
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.db.ChannelOverrideEntity
 import com.example.data.db.DownloadEntity
 import com.example.data.db.PlaylistEntity
+import com.example.data.iptv.PlaylistExpiry
 import com.example.data.iptv.ServerCodeResolver
 import com.example.data.net.HttpClients
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.RemoteKeyDispatcher
+import java.text.NumberFormat
+import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun EditPlaylistScreen(
@@ -273,128 +308,558 @@ fun PlaylistSelectScreen(
     onRefresh: (PlaylistEntity) -> Unit,
     onDelete: (String) -> Unit,
     onAddNew: () -> Unit,
-    onRunHealthCheck: () -> Unit
+    onRunHealthCheck: () -> Unit,
+    sortMode: PlaylistSortMode = PlaylistSortMode.MANUAL,
+    pinnedFirst: Boolean = true,
+    pinnedIds: Set<String> = emptySet(),
+    onSortModeChange: (PlaylistSortMode) -> Unit = {},
+    onPinnedFirstChange: (Boolean) -> Unit = {},
+    onTogglePin: (String) -> Unit = {},
+    onMove: (String, Int) -> Unit = { _, _ -> },
+    onMoveTop: (String) -> Unit = {},
+    onMoveBottom: (String) -> Unit = {}
 ) {
     BackHandler { onClose() }
     val palette = LocalKizilkanPalette.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val numberFormat = remember { NumberFormat.getIntegerInstance(Locale.forLanguageTag("tr-TR")) }
+
+    var typeFilter by rememberSaveable { mutableStateOf("all") }
+    var showSortDialog by remember { mutableStateOf(false) }
+    var reorderMode by rememberSaveable { mutableStateOf(false) }
+    var focusTargetPlaylistId by remember { mutableStateOf<String?>(null) }
+    val focusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+
+    val xtreamCount = remember(playlists) { playlists.count { it.source == "xtream" } }
+    val magCount = remember(playlists) { playlists.count { it.source == "stalker" } }
+    val m3uCount = remember(playlists) { playlists.count { it.source == "m3u_url" || it.source == "m3u_file" } }
+
+    // If active filter becomes empty (e.g. after delete), fall back to "all"
+    LaunchedEffect(playlists, typeFilter) {
+        val emptyFilter = when (typeFilter) {
+            "xtream" -> xtreamCount == 0
+            "stalker" -> magCount == 0
+            "m3u" -> m3uCount == 0
+            else -> false
+        }
+        if (emptyFilter) typeFilter = "all"
+    }
+
+    val visiblePlaylists = remember(playlists, typeFilter) {
+        when (typeFilter) {
+            "xtream" -> playlists.filter { it.source == "xtream" }
+            "stalker" -> playlists.filter { it.source == "stalker" }
+            "m3u" -> playlists.filter { it.source == "m3u_url" || it.source == "m3u_file" }
+            else -> playlists
+        }
+    }
+
+    // Preserve TV D-pad focus & scroll visibility on the moved card after reorder
+    LaunchedEffect(visiblePlaylists, focusTargetPlaylistId) {
+        val targetId = focusTargetPlaylistId ?: return@LaunchedEffect
+        val idx = visiblePlaylists.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            // +2 accounts for header + filter/sort bar items
+            runCatching { listState.animateScrollToItem((idx + 2).coerceAtLeast(0)) }
+            runCatching { focusRequesters[targetId]?.requestFocus() }
+        }
+        focusTargetPlaylistId = null
+    }
 
     Surface(color = palette.background, modifier = Modifier.fillMaxSize()) {
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                Row(
+            item(key = "header") {
+                Column(
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onClose, modifier = Modifier.testTag("playlist_select_back")) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            IconButton(onClick = onClose, modifier = Modifier.testTag("playlist_select_back")) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
+                            }
+                            Column {
+                                Text(
+                                    "Kayıtlı Listelerim",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "Sıra: ${sortMode.label}${if (pinnedFirst && pinnedIds.isNotEmpty()) " • Sabitler üstte" else ""}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        Text("Kayıtlı Listelerim", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = onRunHealthCheck, modifier = Modifier.testTag("playlist_health_btn")) {
+                                Icon(Icons.Default.HealthAndSafety, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Sağlık")
+                            }
+                            Button(
+                                onClick = onAddNew,
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                modifier = Modifier.testTag("playlist_select_add_btn")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Ekle")
+                            }
+                        }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onRunHealthCheck, modifier = Modifier.testTag("playlist_health_btn")) {
-                            Icon(Icons.Default.HealthAndSafety, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Sağlık")
-                        }
-                        Button(
-                            onClick = onAddNew,
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                            modifier = Modifier.testTag("playlist_select_add_btn")
+
+                    // Action row: Sort dialog + Reorder mode toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { showSortDialog = true },
+                            modifier = Modifier.testTag("playlist_sort_btn")
                         ) {
-                            Icon(Icons.Default.Add, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Ekle")
+                            Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sırala", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sırala")
+                        }
+                        if (playlists.size > 1) {
+                            if (reorderMode) {
+                                Button(
+                                    onClick = { reorderMode = false },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                    modifier = Modifier.testTag("playlist_reorder_toggle_btn")
+                                ) {
+                                    Icon(Icons.Default.SwapVert, contentDescription = "Sıralamayı Bitir", modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Düzenlemeyi Bitir")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        typeFilter = "all"
+                                        if (sortMode != PlaylistSortMode.MANUAL) {
+                                            onSortModeChange(PlaylistSortMode.MANUAL)
+                                        }
+                                        reorderMode = true
+                                    },
+                                    modifier = Modifier.testTag("playlist_reorder_toggle_btn")
+                                ) {
+                                    Icon(Icons.Default.SwapVert, contentDescription = "Sırayı Düzenle", modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Sırayı Düzenle")
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            if (playlists.isEmpty()) {
-                item {
+            // L5: Type Filter Chips (hide chips with 0 items)
+            if (playlists.isNotEmpty() && !reorderMode) {
+                item(key = "filter_chips") {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val chips = buildList {
+                            add("all" to "Tümü (${playlists.size})")
+                            if (xtreamCount > 0) add("xtream" to "Xtream ($xtreamCount)")
+                            if (magCount > 0) add("stalker" to "MAG ($magCount)")
+                            if (m3uCount > 0) add("m3u" to "M3U ($m3uCount)")
+                        }
+                        items(chips, key = { it.first }) { (key, label) ->
+                            val selected = typeFilter == key
+                            FilterChip(
+                                selected = selected,
+                                onClick = { typeFilter = key },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = palette.primary,
+                                    selectedLabelColor = Color.White
+                                ),
+                                modifier = Modifier.testTag("playlist_filter_$key")
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (visiblePlaylists.isEmpty()) {
+                item(key = "empty") {
                     Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(14.dp)) {
                         Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Henüz kayıtlı liste yok", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                            Text("Xtream, M3U, MAG veya Sunucu Kodu ekleyerek başlayın.", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                            Text(
+                                if (playlists.isEmpty()) "Henüz kayıtlı liste yok" else "Bu türde kayıtlı liste yok",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                "Xtream, M3U, MAG veya Sunucu Kodu ekleyerek başlayın.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary
+                            )
                         }
                     }
                 }
             }
 
-            items(playlists, key = { it.id }) { pl ->
+            itemsIndexed(visiblePlaylists, key = { _, pl -> pl.id }) { idx, pl ->
                 val isSelected = pl.id == activePlaylistId
-                val backupCount = ServerCodeResolver.parseBackupHosts(pl.backupHostsJson).size
+                val isPinned = pl.id in pinnedIds
+                val sourceUi = playlistSourceUi(pl.source, palette)
+                val backupCount = remember(pl.backupHostsJson) {
+                    ServerCodeResolver.parseBackupHosts(pl.backupHostsJson).size
+                }
+                val expMs = remember(pl.expDate) { PlaylistExpiry.parseMs(pl.expDate) }
+                val expUnlimited = remember(pl.expDate) { PlaylistExpiry.isUnlimited(pl.expDate) }
+                val cardFocusRequester = remember(pl.id) {
+                    focusRequesters.getOrPut(pl.id) { FocusRequester() }
+                }
+
                 Card(
                     colors = CardDefaults.cardColors(
                         containerColor = if (isSelected) palette.primarySoft else palette.surface
                     ),
-                    shape = RoundedCornerShape(14.dp)
+                    border = if (isSelected) BorderStroke(1.5.dp, palette.primary) else BorderStroke(1.dp, palette.border),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("playlist_card_${pl.id}")
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                        // Pinned left accent bar (L6)
+                        if (isPinned) {
+                            Box(
+                                modifier = Modifier
+                                    .width(4.dp)
+                                    .fillMaxHeight()
+                                    .background(palette.primary)
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(pl.name, style = MaterialTheme.typography.titleMedium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (isSelected) {
-                                        Icon(Icons.Default.CheckCircle, contentDescription = "Aktif", tint = palette.primary, modifier = Modifier.size(18.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                // L1: 40dp circular type icon badge
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(sourceUi.tint.copy(alpha = 0.18f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = sourceUi.icon,
+                                        contentDescription = sourceUi.label,
+                                        tint = sourceUi.tint,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = pl.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isSelected) {
+                                            Icon(
+                                                Icons.Default.CheckCircle,
+                                                contentDescription = "Aktif",
+                                                tint = palette.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // L1 readable label chip + tr-TR thousand-grouped counts
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            color = sourceUi.tint.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = sourceUi.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = sourceUi.tint,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "${numberFormat.format(pl.liveCount)} Canlı • ${numberFormat.format(pl.vodCount)} Film • ${numberFormat.format(pl.seriesCount)} Dizi",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    // L2: Formatted expiry + remaining days + semantic color
+                                    val (expiryText, expiryColor) = when {
+                                        expMs != null -> {
+                                            val days = PlaylistExpiry.remainingDays(expMs)
+                                            val dateStr = PlaylistExpiry.formatDateTr(expMs)
+                                            when {
+                                                days <= 0 -> "Süresi doldu ($dateStr)" to palette.danger
+                                                days <= 7 -> "Bitiş: $dateStr · $days gün kaldı" to palette.warning
+                                                else -> "Bitiş: $dateStr · $days gün kaldı" to palette.textSecondary
+                                            }
+                                        }
+                                        expUnlimited -> "Bitiş: Sınırsız" to palette.textSecondary
+                                        pl.expDate.isNotBlank() && pl.expDate.trim().toLongOrNull() == null ->
+                                            "Bitiş: ${pl.expDate.trim()}" to palette.textSecondary
+                                        else -> "" to palette.textSecondary
+                                    }
+
+                                    val extraMeta = buildList {
+                                        if (pl.maxConnections > 0) add("Bağlantı: ${pl.activeConnections}/${pl.maxConnections}")
+                                        if (backupCount > 0) add("+$backupCount Yedek DNS")
+                                    }.joinToString(" • ")
+
+                                    if (expiryText.isNotBlank() || extraMeta.isNotBlank()) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (expiryText.isNotBlank()) {
+                                                Text(
+                                                    text = expiryText,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = expiryColor,
+                                                    fontWeight = if (expiryColor == palette.danger || expiryColor == palette.warning) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            }
+                                            if (extraMeta.isNotBlank()) {
+                                                Text(
+                                                    text = if (expiryText.isNotBlank()) "• $extraMeta" else extraMeta,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                                Text(
-                                    "${pl.source.uppercase()} • ${pl.liveCount} Canlı • ${pl.vodCount} Film • ${pl.seriesCount} Dizi",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textSecondary
-                                )
-                                val meta = buildList {
-                                    if (pl.expDate.isNotBlank()) add("Bitiş: ${pl.expDate}")
-                                    if (pl.maxConnections > 0) add("Bağlantı: ${pl.activeConnections}/${pl.maxConnections}")
-                                    if (backupCount > 0) add("+$backupCount Yedek DNS")
-                                }.joinToString(" • ")
-                                if (meta.isNotBlank()) {
-                                    Text(meta, style = MaterialTheme.typography.labelSmall, color = palette.primary)
+
+                                // Pin button
+                                IconButton(
+                                    onClick = { onTogglePin(pl.id) },
+                                    modifier = Modifier.testTag("pin_pl_${pl.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                        contentDescription = if (isPinned) "Sabitlemeyi Kaldır" else "Sabitle",
+                                        tint = if (isPinned) palette.primary else palette.textSecondary
+                                    )
                                 }
                             }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    onSelect(pl.id)
-                                    onClose()
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                                modifier = Modifier.testTag("select_pl_${pl.id}")
-                            ) {
-                                Text(if (isSelected) "Aktif" else "Seç")
-                            }
-                            OutlinedButton(onClick = { onEdit(pl) }) {
-                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Düzenle")
-                            }
-                            OutlinedButton(onClick = { onRefresh(pl) }) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Yenile")
-                            }
-                            IconButton(onClick = { onDelete(pl.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Sil", tint = palette.danger)
+
+                            if (reorderMode) {
+                                // L6: TV D-pad accessible 4-button manual reorder bar
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            focusTargetPlaylistId = pl.id
+                                            onMoveTop(pl.id)
+                                        },
+                                        enabled = idx > 0,
+                                        modifier = Modifier.testTag("move_top_pl_${pl.id}")
+                                    ) {
+                                        Icon(Icons.Default.VerticalAlignTop, contentDescription = "En Üste", modifier = Modifier.size(18.dp))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            focusTargetPlaylistId = pl.id
+                                            onMove(pl.id, -1)
+                                        },
+                                        enabled = idx > 0,
+                                        modifier = Modifier
+                                            .focusRequester(cardFocusRequester)
+                                            .testTag("move_up_pl_${pl.id}")
+                                    ) {
+                                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Yukarı Taşı", modifier = Modifier.size(20.dp))
+                                        Spacer(Modifier.width(2.dp))
+                                        Text("Yukarı")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            focusTargetPlaylistId = pl.id
+                                            onMove(pl.id, 1)
+                                        },
+                                        enabled = idx < visiblePlaylists.lastIndex,
+                                        modifier = Modifier.testTag("move_down_pl_${pl.id}")
+                                    ) {
+                                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Aşağı Taşı", modifier = Modifier.size(20.dp))
+                                        Spacer(Modifier.width(2.dp))
+                                        Text("Aşağı")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            focusTargetPlaylistId = pl.id
+                                            onMoveBottom(pl.id)
+                                        },
+                                        enabled = idx < visiblePlaylists.lastIndex,
+                                        modifier = Modifier.testTag("move_bottom_pl_${pl.id}")
+                                    ) {
+                                        Icon(Icons.Default.VerticalAlignBottom, contentDescription = "En Alta", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else {
+                                // Preserved standard action buttons
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            onSelect(pl.id)
+                                            onClose()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                        modifier = Modifier.testTag("select_pl_${pl.id}")
+                                    ) {
+                                        Text(if (isSelected) "Aktif" else "Seç")
+                                    }
+                                    OutlinedButton(onClick = { onEdit(pl) }) {
+                                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Düzenle")
+                                    }
+                                    OutlinedButton(onClick = { onRefresh(pl) }) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Yenile")
+                                    }
+                                    IconButton(onClick = { onDelete(pl.id) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Sil", tint = palette.danger)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            item { Spacer(Modifier.height(24.dp)) }
+            item(key = "footer_spacer") { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    // L5: 15-mode Sort Dialog + "Sabitlenenleri en üstte tut" checkbox
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            containerColor = palette.surface,
+            title = {
+                Text("Listeleri Sırala", color = palette.textPrimary, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onPinnedFirstChange(!pinnedFirst) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = pinnedFirst,
+                            onCheckedChange = onPinnedFirstChange,
+                            modifier = Modifier.testTag("sort_pinned_first_checkbox")
+                        )
+                        Text(
+                            "Sabitlenenleri en üstte tut",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    HorizontalDivider(color = palette.border)
+                    LazyColumn(
+                        modifier = Modifier.height(340.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(PlaylistSortMode.entries, key = { it.key }) { mode ->
+                            val selected = mode == sortMode
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSortModeChange(mode)
+                                        if (mode != PlaylistSortMode.MANUAL) reorderMode = false
+                                        showSortDialog = false
+                                    }
+                                    .padding(vertical = 4.dp, horizontal = 4.dp)
+                                    .testTag("sort_mode_${mode.key}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        onSortModeChange(mode)
+                                        if (mode != PlaylistSortMode.MANUAL) reorderMode = false
+                                        showSortDialog = false
+                                    }
+                                )
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (selected) palette.primary else palette.textPrimary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSortDialog = false }) {
+                    Text("Kapat")
+                }
+            }
+        )
     }
 }
 
@@ -592,9 +1057,9 @@ fun DownloadsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(dl.title, style = MaterialTheme.typography.titleSmall, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val statusLabel = when (dl.status) {
-                                    "completed" -> "Tamamlandı (${String.format("%.1f MB", mbDone)})"
-                                    "downloading" -> "İndiriliyor… ${String.format("%.1f / %.1f MB", mbDone, mbTotal)}"
-                                    "paused" -> "Duraklatıldı (${String.format("%.1f MB", mbDone)})"
+                                    "completed" -> "Tamamlandı (${String.format(java.util.Locale.US, "%.1f MB", mbDone)})"
+                                    "downloading" -> "İndiriliyor… ${String.format(java.util.Locale.US, "%.1f / %.1f MB", mbDone, mbTotal)}"
+                                    "paused" -> "Duraklatıldı (${String.format(java.util.Locale.US, "%.1f MB", mbDone)})"
                                     "failed" -> "Hata: ${dl.errorMessage}"
                                     else -> "Sırada"
                                 }

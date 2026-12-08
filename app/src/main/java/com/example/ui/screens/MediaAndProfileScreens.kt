@@ -98,7 +98,8 @@ fun MediaCenterScreen(
     onClose: () -> Unit,
     onAddFile: (LocalMediaEntry) -> Unit,
     onPlayLocal: (LocalMediaEntry) -> Unit,
-    onCastLocalPhoto: (LocalMediaEntry) -> Unit
+    onCastLocalPhoto: (LocalMediaEntry) -> Unit,
+    onRemoveFile: (Uri) -> Unit = {}
 ) {
     BackHandler { onClose() }
     val palette = LocalKizilkanPalette.current
@@ -214,14 +215,26 @@ fun MediaCenterScreen(
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxWidth().aspectRatio(1f)
                                     )
-                                    Text(
-                                        entry.name,
-                                        modifier = Modifier.padding(8.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            entry.name,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { onRemoveFile(entry.uri) },
+                                            modifier = Modifier.size(32.dp).testTag("remove_local_media_${entry.uri.hashCode()}")
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Kaldır", tint = palette.danger, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -248,6 +261,12 @@ fun MediaCenterScreen(
                                         Text(entry.mimeType, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                                     }
                                     Icon(Icons.Default.PlayArrow, contentDescription = "Oynat", tint = palette.primary)
+                                    IconButton(
+                                        onClick = { onRemoveFile(entry.uri) },
+                                        modifier = Modifier.testTag("remove_local_media_${entry.uri.hashCode()}")
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Kaldır", tint = palette.danger)
+                                    }
                                 }
                             }
                         }
@@ -414,7 +433,7 @@ fun ProfileSelectScreen(
                                     if (isLocked) append(" • Şifreli")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isLocked) palette.secondary else palette.textSecondary
+                                color = if (isLocked) palette.warning else palette.textSecondary
                             )
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -747,7 +766,7 @@ fun ProxyAndHealthScreen(
                         OutlinedTextField(
                             value = proxyInput,
                             onValueChange = { proxyInput = it },
-                            label = { Text("Her satıra bir proxy (http://ip:port veya socks5://user:pass@ip:port)") },
+                            label = { Text("Her satıra bir proxy (http://ip:port veya socks5://kullanıcı@ip:port)") },
                             minLines = 3,
                             maxLines = 5,
                             modifier = Modifier.fillMaxWidth().testTag("proxy_input_field")

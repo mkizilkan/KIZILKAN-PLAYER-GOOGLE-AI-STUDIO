@@ -29,45 +29,56 @@ jobs:
             "$SDKMANAGER" --install "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" >/dev/null 2>&1 || true
           fi
 
-      - name: Prepare debug keystore
+      # DÜZELTME H2: Anahtar artık HER derlemede yeniden ÜRETİLMEZ.
+      # Sabit anahtar GitHub Secret'tan gelir -> her yeni APK bir öncekinin ÜSTÜNE kurulur, veri korunur.
+      # Secret yoksa derleme BİLEREK durur (rastgele anahtarla imzalı, üstüne kurulamayan APK üretmemek için).
+      - name: Restore fixed signing keystore (secret)
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::DEBUG_KEYSTORE_BASE64 secret tanımlı değil. Rastgele anahtarla APK üretilmeyecek (üstüne kurulamaz, veri kaybettirir)."
+            exit 1
           fi
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          echo "Anahtar parmak izi (her derlemede AYNI olmalı):"
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256:" | head -1
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Build Debug APK
+      - name: Unit tests
         run: |
           if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
+            ./gradlew :app:testDebugUnitTest --no-daemon
+          else
+            gradle :app:testDebugUnitTest --no-daemon
+          fi
+
+      - name: Build Debug APK
+        run: |
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             ./gradlew :app:assembleDebug --no-daemon
           else
             gradle :app:assembleDebug --no-daemon
           fi
 
+      - name: Verify APK signature is the fixed key
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -E "SHA-256 digest" | head -1
+
       - name: Rename APK
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk KIZILKAN-Player-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "KIZILKAN-Player-debug-run${GITHUB_RUN_NUMBER}.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: KIZILKAN-Player-debug-apk
-          path: KIZILKAN-Player-debug.apk
+          path: KIZILKAN-Player-debug-run*.apk
           retention-days: 30

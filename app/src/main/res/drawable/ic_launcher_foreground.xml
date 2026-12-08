@@ -1,47 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- KIZILKAN ay-yildiz (Turk Bayragi Kanunu oranlari) - ELITE ile ayni geometri -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Subtle outer badge ring within safe 66dp zone -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z"
-        android:strokeWidth="2.5"
-        android:strokeColor="#66E50914" />
-    <!-- Vertical K Pillar -->
-    <path android:pathData="M34,32 L43,32 L43,76 L34,76 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="43"
-                android:endY="76"
-                android:startX="34"
-                android:startY="32"
-                android:type="linear">
-                <item android:color="#FFFFFF" android:offset="0.0" />
-                <item android:color="#E2E4EC" android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Crimson Play-Prism Chevron forming K -->
-    <path android:pathData="M46,54 L72,33 L76,37 L55,54 L76,71 L72,75 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="76"
-                android:endY="75"
-                android:startX="46"
-                android:startY="33"
-                android:type="linear">
-                <item android:color="#FF2A36" android:offset="0.0" />
-                <item android:color="#E50914" android:offset="0.55" />
-                <item android:color="#A8040C" android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Crisp inner play arrow accent -->
+        android:fillColor="#E30A17"
+        android:pathData="M64.067,43.256 A20.09,20.09 0 1,0 64.067,64.744 A16.072,16.072 0 1,1 64.067,43.256 Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M61,47 L73,54 L61,61 Z" />
+        android:fillColor="#E30A17"
+        android:pathData="M62.828,54 L69.769,56.255 L69.769,63.554 L74.059,57.649 L81,59.904 L76.71,54 L81,48.096 L74.059,50.351 L69.769,44.446 L69.769,51.745 Z" />
 </vector>

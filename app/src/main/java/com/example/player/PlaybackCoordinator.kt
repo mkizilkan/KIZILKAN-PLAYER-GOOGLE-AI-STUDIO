@@ -16,6 +16,7 @@ import com.example.player.engine.Media3Callbacks
 import com.example.player.engine.Media3PlayerController
 import com.example.player.engine.MpvCallbacks
 import com.example.player.timeshift.LiveTimeshiftManager
+import com.example.service.BackgroundPlaybackBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,6 +87,9 @@ class PlaybackCoordinator(
 
             override fun onPlaybackChanged(isPlaying: Boolean, isBuffering: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying, isBuffering = isBuffering) }
+                if (isPlaying && BackgroundPlaybackBridge.backgroundPlaybackEnabled) {
+                    BackgroundPlaybackBridge.startServiceIfEnabled(context)
+                }
             }
 
             override fun onVideoSizeChanged(width: Int, height: Int, codec: String) {
@@ -393,7 +397,8 @@ class PlaybackCoordinator(
                 profile = currentBufferProfile,
                 resumePositionMs = if (request.isLive) 0L else request.resumePositionMs,
                 localUri = request.localUri,
-                externalSubtitleUri = _uiState.value.externalSubtitleUri
+                externalSubtitleUri = _uiState.value.externalSubtitleUri,
+                mediaTitle = request.title
             )
         } else {
             media3Controller.hardStop()
@@ -642,6 +647,15 @@ class PlaybackCoordinator(
         activeMpvView?.setSubtitleScale(scale.mpvScale)
     }
 
+    fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        BackgroundPlaybackBridge.backgroundPlaybackEnabled = enabled
+        if (enabled && _uiState.value.isPlaying && _uiState.value.engine == ActiveEngine.MEDIA3) {
+            BackgroundPlaybackBridge.startServiceIfEnabled(context)
+        } else if (!enabled) {
+            BackgroundPlaybackBridge.stopService(context)
+        }
+    }
+
     fun toggleRecording(): String {
         val st = _uiState.value
         if (st.isRecording) {
@@ -653,16 +667,48 @@ class PlaybackCoordinator(
         val url = st.resolvedUrl.ifBlank { req.streamUrl }
         if (url.isBlank() || req.localUri != null) return ""
 
-        if (st.engine == ActiveEngine.MPV && activeMpvView != null) {
-            streamRecorder.startMpvRecording(
-                channelTitle = req.title,
-                startMpvHook = { path -> activeMpvView?.startStreamRecord(path) == true },
-                stopMpvHook = { activeMpvView?.stopStreamRecord() }
-            )
-        } else {
-            streamRecorder.startDirectRecording(req.title, url, st.resolvedHeaders)
+        val maxConnections = (req.playlist?.maxConnections ?: 1).coerceAtLeast(1)
+        val path = chooseRecordingPath(
+            engine = st.engine,
+            hasMpvView = activeMpvView != null,
+            timeshiftRunning = timeshiftManager.isRunning(),
+            maxConnections = maxConnections
+        )
+        flightRecorder.log(
+            category = "recorder",
+            eventName = "REC_PATH",
+            message = "Kayıt yolu seçildi: ${path.key} (maxConn=$maxConnections)",
+            details = mapOf("path" to path.key, "maxConnections" to maxConnections)
+        )
+
+        when (path) {
+            RecordingPath.MPV -> {
+                streamRecorder.startMpvRecording(
+                    channelTitle = req.title,
+                    startMpvHook = { p -> activeMpvView?.startStreamRecord(p) == true },
+                    stopMpvHook = { activeMpvView?.stopStreamRecord() }
+                )
+                _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı (tek bağlantı · MPV)") }
+            }
+            RecordingPath.TEE -> {
+                streamRecorder.startTimeshiftTeeRecording(req.title, timeshiftManager)
+                _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı (tek bağlantı · Timeshift)") }
+            }
+            RecordingPath.TEE_FORCED -> {
+                // Single-connection guarantee (H4): stop direct player socket, open single Timeshift
+                // upstream socket, and tee every closed TS segment directly into the recording file.
+                val gen = ++loadGeneration
+                media3Controller.hardStop()
+                activeMpvView?.stopPlayback()
+                startWithTimeshift(url, st.resolvedHeaders, st.engine, gen)
+                streamRecorder.startTimeshiftTeeRecording(req.title, timeshiftManager)
+                _uiState.update { it.copy(statusBanner = "Tek bağlantılı kayıt başlatılıyor (Timeshift)…") }
+            }
+            RecordingPath.DIRECT -> {
+                streamRecorder.startDirectRecording(req.title, url, st.resolvedHeaders)
+                _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı") }
+            }
         }
-        _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı") }
         return ""
     }
 
@@ -689,6 +735,7 @@ class PlaybackCoordinator(
         progressJob?.cancel()
         streamRecorder.stop()
         stopAllLocalEngines()
+        BackgroundPlaybackBridge.stopService(context)
         _uiState.update { PlaybackUiState(aspectMode = it.aspectMode, subtitleSize = it.subtitleSize) }
     }
 
@@ -742,5 +789,26 @@ class PlaybackCoordinator(
         activeMpvView?.destroyPlayer()
         activeMpvView = null
         castController.release()
+    }
+
+    enum class RecordingPath(val key: String) {
+        MPV("mpv"),
+        TEE("tee"),
+        TEE_FORCED("tee_forced"),
+        DIRECT("direct")
+    }
+
+    companion object {
+        fun chooseRecordingPath(
+            engine: ActiveEngine,
+            hasMpvView: Boolean,
+            timeshiftRunning: Boolean,
+            maxConnections: Int
+        ): RecordingPath = when {
+            engine == ActiveEngine.MPV && hasMpvView -> RecordingPath.MPV
+            timeshiftRunning -> RecordingPath.TEE
+            maxConnections >= 2 -> RecordingPath.DIRECT
+            else -> RecordingPath.TEE_FORCED
+        }
     }
 }

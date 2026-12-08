@@ -8,14 +8,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -163,6 +166,7 @@ fun TvHomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(vertical = 12.dp, horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -562,7 +566,7 @@ private fun TvRailItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusSurface(selected = selected, onClick = onClick)
+            .tvFocusSurface(selected = selected, scaleOnFocus = 1.0f, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 10.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically,
@@ -595,7 +599,7 @@ private fun TvCategoryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusSurface(selected = selected, onClick = onClick)
+            .tvFocusSurface(selected = selected, scaleOnFocus = 1.0f, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -631,6 +635,7 @@ private fun TvChannelWithEpgRow(
         modifier = Modifier
             .fillMaxWidth()
             .tvFocusSurface(
+                scaleOnFocus = 1.0f,
                 baseBackground = palette.surfaceElevated.copy(alpha = 0.55f),
                 onFocused = onFocused,
                 onLongClick = onLongClick,

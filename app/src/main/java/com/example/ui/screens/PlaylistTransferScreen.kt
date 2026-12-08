@@ -104,7 +104,8 @@ fun PlaylistTransferScreen(
     onRefreshDriveInbox: () -> Unit,
     onSendToDriveInbox: (List<PlaylistEntity>, String) -> Unit,
     onReceiveFromDriveInbox: (DriveBackupFile, String, Boolean, (PlaylistTransferBundle) -> Unit) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onDriveAuthFailed: (String, Int?, String?) -> Unit = { msg, _, _ -> onShowMessage(msg) }
 ) {
     BackHandler { onClose() }
     val palette = LocalKizilkanPalette.current
@@ -234,10 +235,13 @@ fun PlaylistTransferScreen(
         color = palette.background,
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
             .testTag("playlist_transfer_screen")
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+        ) {
             // Top Bar
             Row(
                 modifier = Modifier
@@ -550,7 +554,8 @@ fun PlaylistTransferScreen(
                                 onSendToDriveInbox = onSendToDriveInbox,
                                 onReceiveFromDriveInbox = onReceiveFromDriveInbox,
                                 onBundleReadyForConfirm = { bundle -> pendingConfirmBundle = bundle },
-                                onShowMessage = onShowMessage
+                                onShowMessage = onShowMessage,
+                                onDriveAuthFailed = onDriveAuthFailed
                             )
                         }
                     }

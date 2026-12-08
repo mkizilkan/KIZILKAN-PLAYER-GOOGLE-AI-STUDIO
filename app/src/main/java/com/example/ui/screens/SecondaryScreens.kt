@@ -341,7 +341,9 @@ fun SettingsAndDiagnosticsScreen(
     onOpenWelcomeWizard: () -> Unit = {},
     onOpenTransferHub: () -> Unit = {},
     onSetBulkAccountAddEnabled: (Boolean) -> Unit = {},
-    onSetFirebaseCodeSourceUrl: (String) -> Unit = {}
+    onSetFirebaseCodeSourceUrl: (String) -> Unit = {},
+    onSetBackgroundPlayback: (Boolean) -> Unit = {},
+    onDriveAuthFailed: (String, Int?, String?) -> Unit = { msg, _, _ -> onShowMessage(msg) }
 ) {
     BackHandler { onClose() }
     DisposableEffect(Unit) {
@@ -631,6 +633,17 @@ fun SettingsAndDiagnosticsScreen(
                                 )
                             }
                         }
+                        HorizontalDivider(color = palette.border, modifier = Modifier.padding(vertical = 6.dp))
+                        SettingsSwitchRow(
+                            label = "Arka planda oynatmaya devam et (Ses Servisi)",
+                            checked = settings.backgroundPlaybackEnabled,
+                            onCheckedChange = onSetBackgroundPlayback
+                        )
+                        Text(
+                            "Açıkken uygulamadan ayrıldığınızda Media3 yayını arka planda ses olarak devam eder ve bildirimden kontrol edilir.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
                     }
                 }
 
@@ -852,7 +865,7 @@ fun SettingsAndDiagnosticsScreen(
                                                         IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
                                                     )
                                                 }
-                                                is DriveAuthOutcome.Failed -> onShowMessage(outcome.message)
+                                                is DriveAuthOutcome.Failed -> onDriveAuthFailed(outcome.message, outcome.statusCode, outcome.signingSha1)
                                             }
                                         }
                                     },
@@ -916,6 +929,43 @@ fun SettingsAndDiagnosticsScreen(
                         }
                     }
                 }
+
+                // 6. About / Version & App Signing Diagnostics (H2)
+                item {
+                    val signingSha1 = remember { GoogleDriveBackupClient.readAppSigningSha1(context) }
+                    SettingsCard("Uygulama Sürümü ve İmza Bilgisi") {
+                        Text(
+                            text = "Sürüm: ${com.example.BuildConfig.VERSION_NAME} (Derleme #${com.example.BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("settings_app_version_text")
+                        )
+                        Text(
+                            text = "Paket: ${context.packageName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = "İmza SHA-1: ${signingSha1 ?: "Okunamadı"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary,
+                            modifier = Modifier.testTag("settings_signing_sha1_text")
+                        )
+                        if (!signingSha1.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("SHA-1", signingSha1))
+                                    onShowMessage("Uygulama SHA-1 parmak izi kopyalandı.")
+                                },
+                                modifier = Modifier.testTag("copy_sha1_btn")
+                            ) {
+                                Text("SHA-1 Kopyala")
+                            }
+                        }
+                    }
+                }
             }
 
             item { Spacer(Modifier.height(32.dp)) }
@@ -961,7 +1011,7 @@ fun GlobalSearchOverlay(
         onDispose { RemoteKeyDispatcher.isTextInputFocused = false }
     }
     val palette = LocalKizilkanPalette.current
-    Surface(color = palette.background.copy(alpha = 0.97f), modifier = Modifier.fillMaxSize()) {
+    Surface(color = palette.background, modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
