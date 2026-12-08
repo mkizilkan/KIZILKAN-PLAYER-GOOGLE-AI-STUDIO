@@ -34,7 +34,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Schedule
@@ -127,7 +127,7 @@ fun ChannelActionSheetDialog(
                 )
             )
             add(ChannelActionItem(Icons.Default.PushPin, "Ana Ekrana Kısayol Sabitle", onClick = onPinShortcut))
-            add(ChannelActionItem(Icons.Default.OpenInNew, "Harici Oynatıcıda Aç", onClick = onLaunchExternal))
+            add(ChannelActionItem(androidx.compose.material.icons.Icons.AutoMirrored.Filled.OpenInNew, "Harici Oynatıcıda Aç", onClick = onLaunchExternal))
             add(
                 ChannelActionItem(
                     icon = Icons.Default.VisibilityOff,

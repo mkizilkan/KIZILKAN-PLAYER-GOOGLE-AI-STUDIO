@@ -138,8 +138,8 @@ fun EpgTimelineScreen(
 
             Row(modifier = Modifier.weight(1f).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 LazyColumn(modifier = Modifier.weight(0.42f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(liveChannels, key = { it.rowId }) { ch ->
-                        val active = selectedChannel?.rowId == ch.rowId
+                    items(liveChannels, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { ch ->
+                        val active = selectedChannel?.let { it.playlistId == ch.playlistId && it.itemId == ch.itemId } == true
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -976,7 +976,7 @@ fun GlobalSearchOverlay(
                 }
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(results, key = { it.rowId }) { item ->
+                items(results, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -69,7 +69,7 @@ fun CatchupArchiveScreen(
 ) {
     val palette = LocalKizilkanPalette.current
     val nowMs = remember { System.currentTimeMillis() }
-    val dateFmt = remember { SimpleDateFormat("dd MMM • HH:mm", Locale("tr", "TR")) }
+    val dateFmt = remember { SimpleDateFormat("dd MMM • HH:mm", Locale.forLanguageTag("tr-TR")) }
     var onlyPast by remember { mutableStateOf(true) }
 
     LaunchedEffect(archiveChannels, selectedChannel) {

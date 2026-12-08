@@ -250,7 +250,7 @@ fun TvClassicHomeScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(bottom = 24.dp)
                     ) {
-                        items(state.items, key = { it.rowId }) { item ->
+                        items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
                             val isNew = RefreshDiffReport.isNewItem(item.addedAtMs)
                             val epg = if (item.kind == "live") state.nowNextMap[item.epgChannelId.ifBlank { item.itemId }] else null
                             Column(

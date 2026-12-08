@@ -29,7 +29,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.MergeType
+import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -432,7 +432,7 @@ fun AddPlaylistScreen(
                         ) {
                             Text("Kayıtlı Listeler (${playlists.size})", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                             OutlinedButton(onClick = onAnalyzeDuplicates, modifier = Modifier.testTag("analyze_duplicates_btn")) {
-                                Icon(Icons.Default.MergeType, contentDescription = null)
+                                Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.MergeType, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
                                 Text("Aynı Hesap Analizi")
                             }

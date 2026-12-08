@@ -486,7 +486,7 @@ fun TvHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             contentPadding = PaddingValues(bottom = 20.dp)
                         ) {
-                            itemsIndexed(state.items, key = { _, it -> it.rowId }) { index, channel ->
+                            itemsIndexed(state.items, key = { _, it -> "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { index, channel ->
                                 val epg = state.nowNextMap[channel.epgChannelId.ifBlank { channel.itemId }]
                                 TvChannelWithEpgRow(
                                     number = index + 1,
@@ -525,7 +525,7 @@ fun TvHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                             contentPadding = PaddingValues(6.dp)
                         ) {
-                            items(state.items, key = { it.rowId }) { item ->
+                            items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
                                 TvPosterCard(
                                     item = item,
                                     onLongClick = { onLongClickItem(item) },

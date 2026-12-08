@@ -47,7 +47,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
@@ -525,7 +525,7 @@ fun PlayerOverlay(
                         onClick = onLaunchExternalPlayer,
                         modifier = Modifier.testTag("player_external_button")
                     ) {
-                        Icon(Icons.Default.OpenInNew, contentDescription = "Harici Oynatıcı", tint = Color.White)
+                        Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Harici Oynatıcı", tint = Color.White)
                     }
                     IconButton(
                         onClick = onPinChannelShortcut,
@@ -831,7 +831,7 @@ fun PlayerOverlay(
                         }
                         Spacer(Modifier.height(8.dp))
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(liveChannels.take(120), key = { it.rowId }) { ch ->
+                            items(liveChannels.take(120), key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { ch ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()

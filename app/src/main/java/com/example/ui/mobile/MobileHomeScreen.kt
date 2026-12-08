@@ -320,7 +320,7 @@ fun MobileHomeScreen(
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            items(state.items, key = { it.rowId }) { channel ->
+                                            items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { channel ->
                                                 val key = "${channel.playlistId}|${channel.kind}|${channel.itemId}"
                                                 val epg = state.nowNextMap[channel.epgChannelId.ifBlank { channel.itemId }]
                                                 MobileLiveChannelCard(
@@ -356,7 +356,7 @@ fun MobileHomeScreen(
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             verticalArrangement = Arrangement.spacedBy(12.dp)
                                         ) {
-                                            items(state.items, key = { it.rowId }) { item ->
+                                            items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
                                                 MobilePosterCard(
                                                     item = item,
                                                     onClick = { onPlayItem(item) },

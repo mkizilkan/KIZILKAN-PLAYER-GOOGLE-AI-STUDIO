@@ -195,7 +195,7 @@ object FirebaseDnsDirectory {
     const val DEFAULT_CODE_SOURCE = "https://splayer-747601f.asia-southeast1.firebasedatabase.app"
     const val MASTERIPTV_SOURCE = "https://masteriptv-61b16-default-rtdb.europe-west1.firebasedatabase.app"
 
-    private val trLocale = Locale("tr", "TR")
+    private val trLocale = Locale.forLanguageTag("tr-TR")
     private val sentinelRegex = Regex("removed|deleted|sentinel|undefined|null", RegexOption.IGNORE_CASE)
     private val badCharsRegex = Regex("""[\s\\<>"']""")
     private val labelRegex = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$")
@@ -398,7 +398,7 @@ object FirebaseDnsDirectory {
         val freshLower = fresh.map { it.lowercase(Locale.US) }.toSet()
 
         val preferredIsCurrent = preferred != null && freshLower.contains(preferred.lowercase(Locale.US))
-        val currentOrdered = if (preferredIsCurrent && preferred != null) {
+        val currentOrdered = if (preferredIsCurrent) {
             listOf(preferred) + fresh.filterNot { it.equals(preferred, ignoreCase = true) }
         } else {
             fresh
