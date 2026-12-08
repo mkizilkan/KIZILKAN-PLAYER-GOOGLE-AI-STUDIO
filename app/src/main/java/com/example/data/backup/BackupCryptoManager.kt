@@ -76,6 +76,7 @@ class BackupCryptoManager(
                         put("name", p.name)
                         put("isChild", p.isChild)
                         put("pinHash", p.pinHash)
+                        put("recoveryCodeHash", p.recoveryCodeHash)
                         put("themeId", p.themeId)
                         put("tvLayout", p.tvLayout)
                         put("tvPreviewEnabled", p.tvPreviewEnabled)
@@ -222,6 +223,7 @@ class BackupCryptoManager(
                             name = o.getString("name"),
                             isChild = o.optBoolean("isChild", false),
                             pinHash = o.optString("pinHash", ""),
+                            recoveryCodeHash = o.optString("recoveryCodeHash", ""),
                             themeId = o.optString("themeId", "netflix"),
                             tvLayout = o.optString("tvLayout", "columns"),
                             tvPreviewEnabled = o.optBoolean("tvPreviewEnabled", true),

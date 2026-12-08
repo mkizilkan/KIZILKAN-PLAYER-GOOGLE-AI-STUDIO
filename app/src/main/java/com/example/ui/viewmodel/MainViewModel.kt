@@ -22,6 +22,7 @@ import com.example.data.db.MediaItemEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.db.ProfileEntity
 import com.example.data.db.ProxyEntity
+import com.example.data.db.ScanSessionEntity
 import com.example.data.db.SearchNormalizer
 import com.example.data.db.WatchStatEntity
 import com.example.data.diagnostics.FlightRecorder
@@ -70,7 +71,14 @@ import com.example.data.prefs.TimeshiftMode
 import com.example.data.prefs.TvLayoutMode
 import com.example.data.prefs.TvModeOverride
 import com.example.data.prefs.UserSettings
+import com.example.data.iptv.MagBudgetProfile
+import com.example.data.iptv.MagDiscoveryScope
+import com.example.data.scan.BulkScanEngine
+import com.example.data.scan.MagBulkResultItem
 import com.example.data.scan.ProxyPoolManager
+import com.example.data.scan.XtreamBulkCandidate
+import com.example.data.scan.XtreamBulkResultItem
+import com.example.data.security.ProfileSecurityManager
 import com.example.player.ExternalPlayerLauncher
 import com.example.player.PlaybackCoordinator
 import com.example.player.PlaybackRequest
@@ -161,6 +169,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playbackCoordinator = PlaybackCoordinator(application, db, flightRecorder)
     val downloadManager = DownloadManager(application, db.downloadDao(), flightRecorder)
     val proxyPoolManager = ProxyPoolManager(db.proxyDao())
+    val bulkScanEngine = BulkScanEngine(application, db.scanSessionDao(), proxyPoolManager)
     val streamHealthTester = StreamHealthTester()
     val tvFocusMemory = TvFocusMemoryStore(
         onPersistLastKey = { key ->
@@ -182,6 +191,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val proxies: StateFlow<List<ProxyEntity>> = proxyPoolManager.proxiesFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val scanSessions: StateFlow<List<ScanSessionEntity>> = db.scanSessionDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val bulkMagState = bulkScanEngine.magState
+    val bulkXtreamState = bulkScanEngine.xtreamState
+
+    private val _oneTimeRecoveryCodeNotice = MutableStateFlow<Pair<String, String>?>(null)
+    val oneTimeRecoveryCodeNotice: StateFlow<Pair<String, String>?> = _oneTimeRecoveryCodeNotice.asStateFlow()
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val customGroups: StateFlow<List<CustomGroupEntity>> = settings
@@ -232,6 +250,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var driveAccessToken: String = ""
     private var importJob: Job? = null
     private var linkTestJob: Job? = null
+    private var bulkMagJob: Job? = null
+    private var bulkXtreamJob: Job? = null
     private var digitClearJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var previousLiveRequest: PlaybackRequest? = null
@@ -840,11 +860,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mac: String,
         profile: String,
         backupPortals: List<String>,
+        discoveryScope: MagDiscoveryScope = MagDiscoveryScope.FALLBACK,
         onComplete: () -> Unit = {}
     ) {
         importJob?.cancel()
         importJob = viewModelScope.launch {
-            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("MAG Portal bağlanıyor…", 0, 3, 0)) }
+            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("MAG Portal keşfi başlatılıyor…", 0, 3, 0)) }
             runCatching {
                 val (pl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
                     existingId = existingId,
@@ -853,12 +874,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mac = mac,
                     profile = profile,
                     backupPortals = backupPortals,
+                    discoveryScope = discoveryScope,
                     onProgress = { p -> _catalogState.update { it.copy(importProgress = p) } }
                 )
                 selectPlaylist(pl.id)
                 showToast("${pl.name}: ${pl.liveCount} canlı kanal hazır! Film/Dizi arka planda yükleniyor…")
                 onComplete()
-                // Background enrichment without blocking UI
                 launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(pl.id, session) }
             }.onFailure { t ->
                 showToast("MAG Portal hatası: ${t.message}")
@@ -1184,13 +1205,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Profiles, Settings, Parental, Sleep Timer, Backup ---
 
-    fun createProfile(name: String, isChild: Boolean) {
+    fun createProfile(name: String, isChild: Boolean, pin: String? = null) {
         if (name.isBlank()) return
+        val cleanName = name.trim()
+        val cleanPin = pin?.trim().orEmpty()
+        if (cleanPin.isNotEmpty()) {
+            val err = ProfileSecurityManager.pinValidationError(cleanPin)
+            if (err != null) {
+                showToast(err)
+                return
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val id = "prof_${UUID.randomUUID().toString().take(8)}"
-            db.profileDao().upsert(ProfileEntity(id = id, name = name.trim(), isChild = isChild))
+            val artifacts = if (cleanPin.isNotEmpty()) ProfileSecurityManager.createPinSetup(cleanPin) else null
+            db.profileDao().upsert(
+                ProfileEntity(
+                    id = id,
+                    name = cleanName,
+                    isChild = isChild,
+                    pinHash = artifacts?.pinHash.orEmpty(),
+                    recoveryCodeHash = artifacts?.recoveryCodeHash.orEmpty()
+                )
+            )
+            if (artifacts != null) {
+                _oneTimeRecoveryCodeNotice.value = cleanName to artifacts.oneTimeRecoveryCodePlain
+            }
             switchProfile(id)
         }
+    }
+
+    fun setOrChangeProfilePin(profileId: String, newPin: String) {
+        val err = ProfileSecurityManager.pinValidationError(newPin)
+        if (err != null) {
+            showToast(err)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val prof = db.profileDao().getById(profileId) ?: return@launch
+            val artifacts = ProfileSecurityManager.createPinSetup(newPin)
+            db.profileDao().upsert(
+                prof.copy(
+                    pinHash = artifacts.pinHash,
+                    recoveryCodeHash = artifacts.recoveryCodeHash
+                )
+            )
+            _oneTimeRecoveryCodeNotice.value = prof.name to artifacts.oneTimeRecoveryCodePlain
+            showToast("${prof.name} profil şifresi kaydedildi")
+        }
+    }
+
+    fun removeProfilePin(profileId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val prof = db.profileDao().getById(profileId) ?: return@launch
+            db.profileDao().upsert(prof.copy(pinHash = "", recoveryCodeHash = ""))
+            showToast("${prof.name} profil şifresi kaldırıldı")
+        }
+    }
+
+    fun verifyProfilePin(profile: ProfileEntity, input: String): Boolean =
+        ProfileSecurityManager.verifyProfilePin(input, profile.pinHash)
+
+    fun verifyProfileRecoveryCode(profile: ProfileEntity, input: String): Boolean =
+        ProfileSecurityManager.verifyRecoveryCode(input, profile.recoveryCodeHash)
+
+    fun dismissOneTimeRecoveryCodeNotice() {
+        _oneTimeRecoveryCodeNotice.value = null
     }
 
     fun switchProfile(profileId: String) {
@@ -1469,19 +1549,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val activeId = settings.value.activeProfileId
             val existing = db.profileDao().getById(activeId) ?: ProfileEntity(id = activeId, name = profileName)
+            val cleanPin = pin?.trim().orEmpty()
+            val artifacts = if (cleanPin.isNotEmpty() && ProfileSecurityManager.isValidNewPin(cleanPin)) {
+                ProfileSecurityManager.createPinSetup(cleanPin)
+            } else null
             db.profileDao().upsert(
                 existing.copy(
                     name = profileName,
                     themeId = themeId,
-                    pinHash = if (!pin.isNullOrBlank()) sha256(pin) else existing.pinHash
+                    pinHash = artifacts?.pinHash ?: if (cleanPin.isNotEmpty()) sha256(cleanPin) else existing.pinHash,
+                    recoveryCodeHash = artifacts?.recoveryCodeHash ?: existing.recoveryCodeHash
                 )
             )
+            if (artifacts != null) {
+                _oneTimeRecoveryCodeNotice.value = profileName to artifacts.oneTimeRecoveryCodePlain
+            }
             prefs.update { cur ->
                 cur.copy(
                     themeId = themeId,
                     onboardingCompleted = true,
-                    parentalEnabled = !pin.isNullOrBlank() || cur.parentalEnabled,
-                    parentalPinHash = if (!pin.isNullOrBlank()) sha256(pin) else cur.parentalPinHash
+                    parentalEnabled = cleanPin.isNotEmpty() || cur.parentalEnabled,
+                    parentalPinHash = if (cleanPin.isNotEmpty()) sha256(cleanPin) else cur.parentalPinHash
                 )
             }
         }
@@ -2069,6 +2157,172 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Phase 6: Bulk MAG (3-Phase) & Bulk Xtream Scan Orchestration + Checkpoints ---
+
+    fun startBulkMagScan(
+        portals: List<String>,
+        macs: List<String>,
+        explicitPairs: List<Pair<String, String>> = emptyList(),
+        scope: MagDiscoveryScope = MagDiscoveryScope.FALLBACK,
+        budget: MagBudgetProfile = MagBudgetProfile.BALANCED,
+        concurrency: Int = 10,
+        manualSelection: Boolean = false,
+        useProxyPool: Boolean = false,
+        verifyFirstFrame: Boolean = false,
+        preferredProfile: String = "MAG254"
+    ) {
+        bulkMagJob?.cancel()
+        bulkMagJob = viewModelScope.launch {
+            bulkScanEngine.startBulkMagScan(
+                portalsInput = portals,
+                macsInput = macs,
+                explicitPairs = explicitPairs,
+                scope = scope,
+                budgetProfile = budget,
+                concurrency = concurrency,
+                manualSelectionMode = manualSelection,
+                useProxyPool = useProxyPool,
+                verifyFirstFrame = verifyFirstFrame,
+                preferredProfile = preferredProfile
+            )
+        }
+    }
+
+    fun proceedBulkMagSelectedCandidates() {
+        bulkMagJob?.cancel()
+        bulkMagJob = viewModelScope.launch {
+            bulkScanEngine.proceedWithSelectedMagCandidates()
+        }
+    }
+
+    fun retryUncertainBulkMag() {
+        bulkMagJob?.cancel()
+        bulkMagJob = viewModelScope.launch {
+            bulkScanEngine.retryUncertainMagResults()
+        }
+    }
+
+    fun stopBulkMagScan() {
+        bulkMagJob?.cancel()
+    }
+
+    fun importSelectedBulkMagResults(items: List<MagBulkResultItem>, onDone: () -> Unit = {}) {
+        if (items.isEmpty()) return
+        importJob?.cancel()
+        importJob = viewModelScope.launch {
+            var added = 0
+            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Seçili MAG hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
+            for ((idx, item) in items.withIndex()) {
+                runCatching {
+                    val (pl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
+                        existingId = null,
+                        name = "MAG ${item.mac.takeLast(5)}",
+                        portal = item.endpoint,
+                        mac = item.mac,
+                        profile = item.profile,
+                        discoveryScope = MagDiscoveryScope.EXACT,
+                        onProgress = { p ->
+                            _catalogState.update {
+                                it.copy(importProgress = p.copy(stage = "[${idx + 1}/${items.size}] ${p.stage}"))
+                            }
+                        }
+                    )
+                    added++
+                    selectPlaylist(pl.id)
+                    launch(Dispatchers.IO) { catalogRepo.enrichStalkerVodAndSeries(pl.id, session) }
+                }
+            }
+            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
+            showToast("$added/${items.size} MAG hesabı listeye eklendi")
+            if (added > 0) onDone()
+        }
+    }
+
+    fun startBulkXtreamScan(
+        candidates: List<XtreamBulkCandidate>,
+        selectedDirectoryHosts: List<String> = emptyList(),
+        concurrency: Int = 12,
+        timeoutSec: Long = 8L,
+        useProxyPool: Boolean = false,
+        verifyFirstFrame: Boolean = false
+    ) {
+        bulkXtreamJob?.cancel()
+        bulkXtreamJob = viewModelScope.launch {
+            if (candidates.any { it.needsFirebaseLookup } && _catalogState.value.firebaseDirectory.isEmpty()) {
+                runCatching {
+                    val panels = FirebaseDnsClient.fetchPanelDirectory(getApplication(), settings.value.firebaseCodeSourceUrl, forceRefresh = false)
+                    _catalogState.update { it.copy(firebaseDirectory = panels) }
+                }
+            }
+            bulkScanEngine.startBulkXtreamScan(
+                candidates = candidates,
+                firebaseDirectory = _catalogState.value.firebaseDirectory,
+                selectedDirectoryHosts = selectedDirectoryHosts,
+                concurrency = concurrency,
+                timeoutSec = timeoutSec,
+                useProxyPool = useProxyPool,
+                verifyFirstFrame = verifyFirstFrame
+            )
+        }
+    }
+
+    fun retryFailedBulkXtream() {
+        bulkXtreamJob?.cancel()
+        bulkXtreamJob = viewModelScope.launch {
+            bulkScanEngine.retryFailedXtreamResults()
+        }
+    }
+
+    fun stopBulkXtreamScan() {
+        bulkXtreamJob?.cancel()
+    }
+
+    fun importSelectedBulkXtreamResults(items: List<XtreamBulkResultItem>, onDone: () -> Unit = {}) {
+        if (items.isEmpty()) return
+        importJob?.cancel()
+        importJob = viewModelScope.launch {
+            var added = 0
+            _catalogState.update { it.copy(isImporting = true, importProgress = ImportProgress("Seçili Xtream hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
+            for ((idx, item) in items.withIndex()) {
+                runCatching {
+                    val pl = catalogRepo.addOrRefreshXtream(
+                        existingId = null,
+                        name = item.displayName.ifBlank { item.username },
+                        host = item.resolvedHost,
+                        username = item.username,
+                        password = item.password,
+                        onProgress = { p ->
+                            _catalogState.update {
+                                it.copy(importProgress = p.copy(stage = "[${idx + 1}/${items.size}] ${p.stage}"))
+                            }
+                        }
+                    )
+                    added++
+                    selectPlaylist(pl.id)
+                }
+            }
+            _catalogState.update { it.copy(isImporting = false, importProgress = null) }
+            showToast("$added/${items.size} Xtream hesabı listeye eklendi")
+            if (added > 0) onDone()
+        }
+    }
+
+    fun resumeScanSession(session: ScanSessionEntity) {
+        if (session.scanType == "mag_bulk") {
+            bulkMagJob?.cancel()
+            bulkMagJob = viewModelScope.launch { bulkScanEngine.resumeCheckpoint(session) }
+        } else {
+            bulkXtreamJob?.cancel()
+            bulkXtreamJob = viewModelScope.launch { bulkScanEngine.resumeCheckpoint(session) }
+        }
+    }
+
+    fun deleteScanSession(sessionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.scanSessionDao().deleteById(sessionId)
+        }
+    }
+
     private fun sha256(value: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
@@ -2077,6 +2331,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         firebaseDiscoveryJob?.cancel()
+        bulkMagJob?.cancel()
+        bulkXtreamJob?.cancel()
         playbackCoordinator.releaseAll()
     }
 

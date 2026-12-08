@@ -6,12 +6,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.backup.BackupCryptoManager
@@ -324,7 +328,7 @@ class KizilkanSmokeSimulationTest {
                     onAddXtream = { _, _, _, _, _, _, _ -> },
                     onAddM3uUrl = { _, _, _, _, _ -> },
                     onImportM3uFile = { _, _ -> },
-                    onAddStalker = { _, _, _, _, _ -> },
+                    onAddStalker = { _, _, _, _, _, _ -> },
                     onCancelImport = {},
                     onDeletePlaylist = {},
                     onAnalyzeDuplicates = {},
@@ -520,7 +524,7 @@ class KizilkanSmokeSimulationTest {
                         activeProfileId = "default",
                         onClose = {},
                         onSelectProfile = {},
-                        onCreateProfile = { _, _ -> },
+                        onCreateProfile = { _, _, _ -> },
                         onDeleteProfile = {}
                     )
                     9 -> StatsScreen(
@@ -654,5 +658,238 @@ class KizilkanSmokeSimulationTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun smoke_m3uXtreamPromptDialog_convertsToXtreamOrKeepsM3u() {
+        var addedXtreamHost = ""
+        var addedXtreamUser = ""
+        var addedXtreamPass = ""
+        var addedM3uUrl = ""
+
+        composeRule.setContent {
+            KizilkanTheme(themeId = "netflix", isTvMode = false) {
+                AddPlaylistScreen(
+                    playlists = emptyList(),
+                    duplicateGroups = emptyList(),
+                    isImporting = false,
+                    importProgress = null,
+                    onClose = {},
+                    onAddXtream = { _, h, u, p, _, _, _ ->
+                        addedXtreamHost = h
+                        addedXtreamUser = u
+                        addedXtreamPass = p
+                    },
+                    onAddM3uUrl = { _, u, _, _, _ -> addedM3uUrl = u },
+                    onImportM3uFile = { _, _ -> },
+                    onAddStalker = { _, _, _, _, _, _ -> },
+                    onCancelImport = {},
+                    onDeletePlaylist = {},
+                    onAnalyzeDuplicates = {},
+                    onMergeDuplicateGroup = {},
+                    onOpenLinkTester = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Switch to M3U URL tab and enter an Xtream-compatible get.php URL
+        composeRule.onNodeWithTag("mode_chip_m3u_url").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("input_m3u_url").performScrollTo().performTextInput(
+            "http://demo.panel.tv:8080/get.php?username=mustafa&password=pass99&type=m3u_plus"
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("xtream_m3u_detected_hint").performScrollTo().assertIsDisplayed()
+
+        // Submit -> opens Xtream prompt dialog -> Confirm converts to Xtream automatically
+        composeRule.onNodeWithTag("submit_add_playlist_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("xtream_m3u_prompt_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("xtream_m3u_confirm_btn").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("http://demo.panel.tv:8080", addedXtreamHost)
+        assertEquals("mustafa", addedXtreamUser)
+        assertEquals("pass99", addedXtreamPass)
+        assertEquals("", addedM3uUrl)
+
+        // Submit again -> choose "Hayır, M3U Olarak Ekle" -> proceeds as M3U URL
+        composeRule.onNodeWithTag("submit_add_playlist_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("xtream_m3u_keep_m3u_btn").performClick()
+        composeRule.waitForIdle()
+        assertTrue(addedM3uUrl.contains("get.php"))
+    }
+
+    @Test
+    fun smoke_m3uDownloader_recoversFromHttp520Automatically() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val serverThread = Thread {
+            val m3uBody = "#EXTM3U\n#EXTINF:-1 group-title=\"Ulusal\",TRT 1 HD\nhttp://127.0.0.1/live/1.ts\n"
+            while (!server.isClosed && attempts.get() < 3) {
+                try {
+                    val sock = server.accept()
+                    val n = attempts.incrementAndGet()
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = s.getOutputStream()
+                        if (n == 1) {
+                            // First attempt simulates Cloudflare HTTP 520 Origin Error
+                            out.write("HTTP/1.1 520 Web Server Returned an Unknown Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        } else {
+                            // Retry with fallback UA/profile succeeds with HTTP 200 M3U
+                            val bytes = m3uBody.toByteArray(Charsets.UTF_8)
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.write(bytes)
+                        }
+                        out.flush()
+                    }
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val recorder = com.example.data.diagnostics.FlightRecorder(db.flightEventDao())
+            val repo = com.example.data.iptv.CatalogRepository(context, db, recorder)
+            val playlist = repo.addOrRefreshM3uUrl(
+                name = "520 Kurtarma Testi",
+                url = "http://127.0.0.1:$port/list.m3u",
+                onProgress = {}
+            )
+            assertEquals(1, playlist.liveCount)
+            assertTrue("Expected automatic retry after HTTP 520", attempts.get() >= 2)
+        } finally {
+            runCatching { server.close() }
+            db.close()
+        }
+    }
+
+    @Test
+    fun smoke_bulkMagAndXtreamTabsDirectlyVisible_withMacGenerator() {
+        composeRule.setContent {
+            KizilkanTheme(themeId = "netflix", isTvMode = false) {
+                AddPlaylistScreen(
+                    playlists = emptyList(),
+                    duplicateGroups = emptyList(),
+                    isImporting = false,
+                    importProgress = null,
+                    bulkAccountAddEnabled = true,
+                    firebaseDirectory = sampleDirectory(),
+                    onClose = {},
+                    onAddXtream = { _, _, _, _, _, _, _ -> },
+                    onAddM3uUrl = { _, _, _, _, _ -> },
+                    onImportM3uFile = { _, _ -> },
+                    onAddStalker = { _, _, _, _, _, _ -> },
+                    onCancelImport = {},
+                    onDeletePlaylist = {},
+                    onAnalyzeDuplicates = {},
+                    onMergeDuplicateGroup = {},
+                    onOpenLinkTester = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Bulk MAG tab directly visible on AddPlaylistScreen
+        composeRule.onNodeWithTag("mode_chip_bulk_mag").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("bulk_mag_form").assertIsDisplayed()
+
+        // Open MAC Range Generator and append generated MACs
+        composeRule.onNodeWithTag("toggle_mac_generator_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mac_gen_apply_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        // Bulk Xtream tab directly visible and parses live combo input
+        composeRule.onNodeWithTag("add_playlist_lazy_list").performScrollToIndex(2)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mode_chip_bulk_xtream").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("bulk_xtream_input").performScrollTo().performTextInput(
+            "http://demo.tv:8080|user1|pass1\nhttp://demo.tv:8080|user2|pass2"
+        )
+        composeRule.waitForIdle()
+        assertTrue(
+            composeRule.onAllNodesWithText("2 hesap", substring = true).fetchSemanticsNodes().isNotEmpty()
+        )
+    }
+
+    @Test
+    fun smoke_profilePin_oneTimeRecoveryDialog_andUnlockFlow() {
+        val artifacts = com.example.data.security.ProfileSecurityManager.createPinSetup("123456")
+        val lockedProfile = ProfileEntity(
+            id = "locked_p1",
+            name = "Mustafa Özel",
+            pinHash = artifacts.pinHash,
+            recoveryCodeHash = artifacts.recoveryCodeHash
+        )
+
+        var showNotice by mutableStateOf(true)
+        var unlockedProfileId = ""
+
+        composeRule.setContent {
+            KizilkanTheme(themeId = "netflix", isTvMode = false) {
+                if (showNotice) {
+                    com.example.ui.screens.OneTimeRecoveryCodeDialog(
+                        profileName = lockedProfile.name,
+                        recoveryCode = artifacts.oneTimeRecoveryCodePlain,
+                        onDismissConfirmed = { showNotice = false }
+                    )
+                } else {
+                    ProfileSelectScreen(
+                        profiles = listOf(
+                            ProfileEntity(id = "default", name = "Ana Profil"),
+                            lockedProfile
+                        ),
+                        activeProfileId = "default",
+                        onClose = {},
+                        onSelectProfile = { unlockedProfileId = it },
+                        onCreateProfile = { _, _, _ -> },
+                        onDeleteProfile = {},
+                        onVerifyProfilePin = { p, input ->
+                            com.example.data.security.ProfileSecurityManager.verifyProfilePin(input, p.pinHash)
+                        },
+                        onVerifyProfileRecoveryCode = { p, input ->
+                            com.example.data.security.ProfileSecurityManager.verifyRecoveryCode(input, p.recoveryCodeHash)
+                        }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Confirm button must stay disabled until user checks the "Not ettim" checkbox
+        composeRule.onNodeWithTag("one_time_recovery_code_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("recovery_code_confirm_btn").assertIsNotEnabled()
+        composeRule.onNodeWithTag("recovery_code_noted_checkbox").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("recovery_code_confirm_btn").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+
+        // Switch to locked profile -> triggers PIN dialog -> enters valid PIN -> unlocks
+        composeRule.onNodeWithTag("profile_card_locked_p1").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("profile_unlock_pin_input").assertIsDisplayed().performTextInput("123456")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("profile_unlock_confirm_btn").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("locked_p1", unlockedProfileId)
     }
 }

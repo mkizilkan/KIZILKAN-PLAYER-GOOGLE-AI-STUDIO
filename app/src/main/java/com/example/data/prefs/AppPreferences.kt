@@ -165,7 +165,7 @@ data class UserSettings(
     val coloredRemoteJson: String = "",
     val tvLastFocusKey: String = "",
     val googleDriveClientId: String = "",
-    val bulkAccountAddEnabled: Boolean = false,
+    val bulkAccountAddEnabled: Boolean = true,
     val firebaseCodeSourceUrl: String = com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE
 ) {
     val coloredRemoteMap: ColoredRemoteMap
@@ -225,7 +225,7 @@ class AppPreferences(private val context: Context) {
         coloredRemoteJson = p[Keys.COLORED_REMOTE_JSON] ?: "",
         tvLastFocusKey = p[Keys.TV_LAST_FOCUS_KEY] ?: "",
         googleDriveClientId = p[Keys.GOOGLE_DRIVE_CLIENT_ID] ?: "",
-        bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: false,
+        bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: true,
         firebaseCodeSourceUrl = p[Keys.FIREBASE_CODE_SOURCE_URL]
             ?.takeIf { it.isNotBlank() }
             ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE

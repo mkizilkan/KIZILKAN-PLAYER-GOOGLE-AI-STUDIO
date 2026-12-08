@@ -260,7 +260,7 @@ fun FirebaseStbSingleForm(
     isImporting: Boolean,
     onLoadDirectory: (Boolean) -> Unit,
     onUpdateCodeSource: (String) -> Unit,
-    onAddManualStalker: (name: String, portal: String, mac: String, profile: String, backups: List<String>) -> Unit,
+    onAddManualStalker: (name: String, portal: String, mac: String, profile: String, backups: List<String>, scope: com.example.data.iptv.MagDiscoveryScope) -> Unit,
     onStartStbDiscovery: (
         mode: StbAddMode,
         scope: DirectoryScope,
@@ -286,6 +286,7 @@ fun FirebaseStbSingleForm(
     var macAddress by remember { mutableStateOf("00:1A:79:") }
     var serialNumber by remember { mutableStateOf("") }
     var magProfile by remember { mutableStateOf("MAG254") }
+    var magDiscoveryScope by remember { mutableStateOf(com.example.data.iptv.MagDiscoveryScope.FALLBACK) }
     var speed by remember { mutableStateOf(ScanSpeedProfile.SAFE) }
 
     LaunchedEffect(stbMode) {
@@ -407,10 +408,29 @@ fun FirebaseStbSingleForm(
         }
 
         if (stbMode == StbAddMode.MANUAL) {
+            Text(
+                "Port & Yol Keşif Kapsamı (55+ port, version.js/xpcom, DoH)",
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textSecondary
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                com.example.data.iptv.MagDiscoveryScope.entries.forEach { sc ->
+                    FilterChip(
+                        selected = magDiscoveryScope == sc,
+                        onClick = { magDiscoveryScope = sc },
+                        label = { Text(sc.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.primary,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("single_stb_scope_${sc.key}")
+                    )
+                }
+            }
             Button(
                 onClick = {
                     val backups = backupPortalsText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                    onAddManualStalker(customName, portalUrl.trim(), macAddress.trim(), magProfile, backups)
+                    onAddManualStalker(customName, portalUrl.trim(), macAddress.trim(), magProfile, backups, magDiscoveryScope)
                 },
                 enabled = portalUrl.isNotBlank() && macAddress.trim().length >= 17 && !isImporting,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
@@ -418,7 +438,7 @@ fun FirebaseStbSingleForm(
             ) {
                 Icon(Icons.Default.Add, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Tekli MAG Hesabını Doğrula ve Ekle")
+                Text("Tekli MAG Hesabını Keşfet, Doğrula ve Ekle")
             }
         } else {
             ScanSpeedSelectorRow(selected = speed, onSelect = { speed = it })

@@ -15,6 +15,8 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
+import okhttp3.OkHttpClient
+
 data class StalkerSession(
     val portalEndpoint: String,
     val token: String,
@@ -23,6 +25,32 @@ data class StalkerSession(
     val expDate: String,
     val createdAt: String,
     val headers: Map<String, String>
+)
+
+enum class MagAccountStatus(val key: String, val label: String) {
+    VALID("valid", "Geçerli"),
+    PROBABLE("probable", "Muhtemel"),
+    UNVERIFIED("unverified", "Doğrulanmadı"),
+    EXPIRED("expired", "Süresi Doldu"),
+    BLOCKED("blocked", "Engelli"),
+    PROTECTED("protected", "Korumalı / 429"),
+    NO_PORTAL("no-portal", "Portal Yok"),
+    ERROR("error", "Hata")
+}
+
+data class MagVerifyOutcome(
+    val status: MagAccountStatus,
+    val endpoint: String,
+    val mac: String,
+    val profile: String = "MAG254",
+    val expDate: String = "",
+    val liveCategories: Int = 0,
+    val vodCategories: Int = 0,
+    val seriesCategories: Int = 0,
+    val sampleLiveUrl: String = "",
+    val sampleHeaders: Map<String, String> = emptyMap(),
+    val protection: MagProtectionSignal? = null,
+    val detail: String = ""
 )
 
 data class ResolvedPlaybackTarget(
@@ -60,32 +88,61 @@ object StalkerClient {
     suspend fun handshake(
         portalInput: String,
         macInput: String,
-        preferredProfile: String = "MAG254"
+        preferredProfile: String = "MAG254",
+        discoveryScope: MagDiscoveryScope = MagDiscoveryScope.FALLBACK,
+        budgetProfile: MagBudgetProfile = MagBudgetProfile.BALANCED,
+        client: OkHttpClient = HttpClients.apiClient,
+        onStatus: (suspend (String) -> Unit)? = null
     ): StalkerSession = withContext(Dispatchers.IO) {
         val mac = macInput.trim().uppercase()
-        val candidates = candidateEndpoints(portalInput)
+        val normalized = HttpClients.normalizeBaseUrl(portalInput)
+        runCatching { MagHostFailover.ensureLivePin(normalized) }
+
+        val candidates = linkedSetOf<String>()
+        // If already a direct .php endpoint, try it immediately first
+        if (normalized.contains(".php", ignoreCase = true)) {
+            candidates.add(normalized)
+        } else {
+            onStatus?.invoke("MAG port ve yol keşfi yapılıyor…")
+            val report = runCatching {
+                MagPortalDiscovery.discoverHost(
+                    rawPortalInput = normalized,
+                    scope = discoveryScope,
+                    budgetProfile = budgetProfile,
+                    client = client,
+                    onProgress = { p -> onStatus?.invoke("${p.host}: ${p.stage}") }
+                )
+            }.getOrNull()
+            report?.bestPortal?.endpoint?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+            report?.candidates
+                ?.filter { it.kind != MagCandidateKind.PROTECTED }
+                ?.sortedByDescending { it.score }
+                ?.forEach { candidates.add(it.endpoint) }
+        }
+        // Always include legacy/family fallback endpoints if passive discovery yielded empty or failed handshake
+        candidateEndpoints(normalized).forEach { candidates.add(it) }
+
         val profiles = listOf(preferredProfile, if (preferredProfile == "MAG254") "MAG320" else "MAG254").distinct()
         var lastError: Throwable? = null
 
         for (endpoint in candidates) {
             for (profile in profiles) {
                 try {
+                    onStatus?.invoke("MAG el sıkışması ($profile): $endpoint")
                     val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile)
                     val hsUrl = "$endpoint?type=stb&action=handshake&token=&JsHttpRequest=1-xml"
-                    val hsJson = JSONObject(getJson(hsUrl, baseHeaders))
+                    val hsJson = JSONObject(getJson(hsUrl, baseHeaders, client))
                     val token = hsJson.optJSONObject("js")?.optString("token").orEmpty()
                     if (token.isBlank()) continue
 
                     val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile)
-                    // Activate profile
                     runCatching {
-                        getJson("$endpoint?type=stb&action=get_profile&hd=1&ver=ImageDescription&num_banks=2&stb_type=$profile&JsHttpRequest=1-xml", authHeaders)
+                        getJson("$endpoint?type=stb&action=get_profile&hd=1&ver=ImageDescription&num_banks=2&stb_type=$profile&JsHttpRequest=1-xml", authHeaders, client)
                     }
-                    // Fetch account expiry/creation metadata
                     var expDate = ""
                     var createdAt = ""
                     runCatching {
-                        val accJson = JSONObject(getJson("$endpoint?type=account_info&action=get_main_info&JsHttpRequest=1-xml", authHeaders))
+                        val accJson = JSONObject(getJson("$endpoint?type=account_info&action=get_main_info&JsHttpRequest=1-xml", authHeaders, client))
                         val js = accJson.optJSONObject("js")
                         expDate = js?.optString("phone", "").orEmpty().ifBlank { js?.optString("end_date", "").orEmpty() }
                         createdAt = js?.optString("created", "").orEmpty()
@@ -107,6 +164,252 @@ object StalkerClient {
             }
         }
         throw IOException("MAG portal bağlantısı kurulamadı: ${lastError?.message ?: "Yanıt yok"}")
+    }
+
+    /**
+     * Rich 8-state MAG account verification used by Bulk MAG scanning.
+     * Classifies VALID / PROBABLE / UNVERIFIED / EXPIRED / BLOCKED / PROTECTED / NO_PORTAL / ERROR,
+     * collects Live/VOD/Series category previews, and optionally resolves 1 sample live URL for FrameProbe.
+     */
+    suspend fun verifyAccountRich(
+        endpoint: String,
+        macInput: String,
+        preferredProfile: String = "MAG254",
+        client: OkHttpClient = HttpClients.probeClient,
+        rateGate: MagHostRateGate? = null,
+        fetchCategoryPreview: Boolean = true,
+        resolveSampleLiveUrl: Boolean = false
+    ): MagVerifyOutcome = withContext(Dispatchers.IO) {
+        val mac = macInput.trim().uppercase()
+        rateGate?.protectionFor(endpoint)?.let { prot ->
+            return@withContext MagVerifyOutcome(
+                status = MagAccountStatus.PROTECTED,
+                endpoint = endpoint,
+                mac = mac,
+                profile = preferredProfile,
+                protection = prot,
+                detail = prot.detail
+            )
+        }
+
+        val profiles = listOf(preferredProfile, if (preferredProfile == "MAG254") "MAG320" else "MAG254").distinct()
+        var lastError = ""
+        for (profile in profiles) {
+            rateGate?.awaitPermit(endpoint)
+            val baseHeaders = buildStalkerHeaders(endpoint, mac, "", profile)
+            val hsUrl = "$endpoint?type=stb&action=handshake&token=&JsHttpRequest=1-xml"
+            val hsResp = fetchRawWithProtection(hsUrl, baseHeaders, client, rateGate)
+            if (hsResp.protection != null) {
+                return@withContext MagVerifyOutcome(
+                    status = MagAccountStatus.PROTECTED,
+                    endpoint = endpoint,
+                    mac = mac,
+                    profile = profile,
+                    protection = hsResp.protection,
+                    detail = hsResp.protection.detail
+                )
+            }
+            if (hsResp.httpCode == 404 || hsResp.httpCode == 410) {
+                return@withContext MagVerifyOutcome(
+                    status = MagAccountStatus.NO_PORTAL,
+                    endpoint = endpoint,
+                    mac = mac,
+                    profile = profile,
+                    detail = "API yolu bulunamadı (HTTP ${hsResp.httpCode})"
+                )
+            }
+            if (hsResp.httpCode !in 200..299 || hsResp.body.isBlank()) {
+                lastError = hsResp.error.ifBlank { "HTTP ${hsResp.httpCode}" }
+                continue
+            }
+
+            val token = runCatching {
+                JSONObject(hsResp.body).optJSONObject("js")?.optString("token").orEmpty()
+            }.getOrDefault("")
+            if (token.isBlank()) {
+                lastError = "Handshake token boş"
+                continue
+            }
+
+            val authHeaders = buildStalkerHeaders(endpoint, mac, token, profile)
+            rateGate?.awaitPermit(endpoint)
+            val profResp = fetchRawWithProtection(
+                "$endpoint?type=stb&action=get_profile&hd=1&ver=ImageDescription&num_banks=2&stb_type=$profile&JsHttpRequest=1-xml",
+                authHeaders,
+                client,
+                rateGate
+            )
+            if (profResp.protection != null) {
+                return@withContext MagVerifyOutcome(
+                    status = MagAccountStatus.PROTECTED,
+                    endpoint = endpoint,
+                    mac = mac,
+                    profile = profile,
+                    protection = profResp.protection,
+                    detail = profResp.protection.detail
+                )
+            }
+            val profJs = runCatching { JSONObject(profResp.body).optJSONObject("js") }.getOrNull()
+            val profId = profJs?.optString("id", "").orEmpty()
+            val blocked = profJs?.optInt("blocked", 0) == 1 ||
+                profJs?.optString("blocked", "") == "1" ||
+                profResp.body.contains("\"status\":0", true)
+            if (blocked) {
+                return@withContext MagVerifyOutcome(
+                    status = MagAccountStatus.BLOCKED,
+                    endpoint = endpoint,
+                    mac = mac,
+                    profile = profile,
+                    detail = "Hesap engelli/devre dışı"
+                )
+            }
+
+            rateGate?.awaitPermit(endpoint)
+            val accResp = fetchRawWithProtection(
+                "$endpoint?type=account_info&action=get_main_info&JsHttpRequest=1-xml",
+                authHeaders,
+                client,
+                rateGate
+            )
+            val accJs = runCatching { JSONObject(accResp.body).optJSONObject("js") }.getOrNull()
+            val expDate = accJs?.optString("phone", "").orEmpty()
+                .ifBlank { accJs?.optString("end_date", "").orEmpty() }
+                .ifBlank { profJs?.optString("expire_billing_date", "").orEmpty() }
+                .trim()
+
+            if (isDateClearlyExpired(expDate)) {
+                return@withContext MagVerifyOutcome(
+                    status = MagAccountStatus.EXPIRED,
+                    endpoint = endpoint,
+                    mac = mac,
+                    profile = profile,
+                    expDate = expDate,
+                    detail = "Bitiş tarihi geçmiş ($expDate)"
+                )
+            }
+
+            var liveCats = 0
+            var vodCats = 0
+            var seriesCats = 0
+            var sampleUrl = ""
+
+            if (fetchCategoryPreview) {
+                runCatching {
+                    val g = fetchRawWithProtection("$endpoint?type=itv&action=get_genres&JsHttpRequest=1-xml", authHeaders, client, rateGate)
+                    liveCats = JSONObject(g.body).optJSONArray("js")?.length() ?: 0
+                }
+                runCatching {
+                    val v = fetchRawWithProtection("$endpoint?type=vod&action=get_categories&JsHttpRequest=1-xml", authHeaders, client, rateGate)
+                    vodCats = JSONObject(v.body).optJSONArray("js")?.length() ?: 0
+                }
+                runCatching {
+                    val s = fetchRawWithProtection("$endpoint?type=series&action=get_categories&JsHttpRequest=1-xml", authHeaders, client, rateGate)
+                    seriesCats = JSONObject(s.body).optJSONArray("js")?.length() ?: 0
+                }
+            }
+
+            if (resolveSampleLiveUrl && liveCats > 0) {
+                runCatching {
+                    val chResp = fetchRawWithProtection("$endpoint?type=itv&action=get_ordered_list&p=1&JsHttpRequest=1-xml", authHeaders, client, rateGate)
+                    val firstCh = JSONObject(chResp.body).optJSONObject("js")?.optJSONArray("data")?.optJSONObject(0)
+                    val cmd = firstCh?.optString("cmd", "").orEmpty()
+                    if (cmd.isNotBlank()) {
+                        val createUrl = "$endpoint?type=itv&action=create_link&cmd=${URLEncoder.encode(cmd, "UTF-8")}&JsHttpRequest=1-xml"
+                        val linkResp = fetchRawWithProtection(createUrl, authHeaders, client, rateGate)
+                        val rawCmd = JSONObject(linkResp.body).optJSONObject("js")?.optString("cmd").orEmpty()
+                        sampleUrl = extractDirectUrlFromCmd(rawCmd).ifBlank { extractDirectUrlFromCmd(cmd) }
+                    }
+                }
+            }
+
+            val totalCats = liveCats + vodCats + seriesCats
+            val finalStatus = when {
+                totalCats > 0 -> MagAccountStatus.VALID
+                profId.isNotBlank() || expDate.isNotBlank() -> MagAccountStatus.PROBABLE
+                else -> MagAccountStatus.UNVERIFIED
+            }
+            val detailText = when (finalStatus) {
+                MagAccountStatus.VALID -> "Aktif ($liveCats Canlı / $vodCats Film / $seriesCats Dizi)"
+                MagAccountStatus.PROBABLE -> "Profil yanıtı var; kategori doğrulaması sınırlı"
+                else -> "Token alındı ancak profil/kategori doğrulanamadı"
+            }
+            return@withContext MagVerifyOutcome(
+                status = finalStatus,
+                endpoint = endpoint,
+                mac = mac,
+                profile = profile,
+                expDate = expDate,
+                liveCategories = liveCats,
+                vodCategories = vodCats,
+                seriesCategories = seriesCats,
+                sampleLiveUrl = sampleUrl,
+                sampleHeaders = authHeaders,
+                detail = detailText
+            )
+        }
+
+        MagVerifyOutcome(
+            status = if (lastError.contains("timeout", true)) MagAccountStatus.UNVERIFIED else MagAccountStatus.ERROR,
+            endpoint = endpoint,
+            mac = mac,
+            profile = preferredProfile,
+            detail = lastError.ifBlank { "MAC doğrulanamadı" }
+        )
+    }
+
+    private data class RawFetchResult(
+        val httpCode: Int = 0,
+        val body: String = "",
+        val protection: MagProtectionSignal? = null,
+        val error: String = ""
+    )
+
+    private suspend fun fetchRawWithProtection(
+        url: String,
+        headers: Map<String, String>,
+        client: OkHttpClient,
+        rateGate: MagHostRateGate?
+    ): RawFetchResult {
+        val (effectiveUrl, hostHeader) = MagHostFailover.applyPinToHttpRequest(url)
+        val reqBuilder = Request.Builder().url(effectiveUrl)
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        if (!hostHeader.isNullOrBlank()) reqBuilder.header("Host", hostHeader)
+        return try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val hMap = linkedMapOf<String, String>()
+                resp.headers.names().forEach { n -> resp.header(n)?.let { hMap[n] = it } }
+                val body = resp.body?.string().orEmpty()
+                val prot = MagResponseFingerprinter.observeProtection(resp.code, hMap, body)
+                if (prot != null) {
+                    rateGate?.recordProtection(url, prot)
+                    return RawFetchResult(resp.code, body, prot, prot.detail)
+                }
+                if (resp.code in 200..399) rateGate?.recordSuccess(url)
+                RawFetchResult(resp.code, body)
+            }
+        } catch (t: Throwable) {
+            RawFetchResult(error = t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private fun isDateClearlyExpired(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        val cleaned = raw.trim()
+        // Parse YYYY-MM-DD or Unix epoch seconds
+        val epoch = cleaned.toLongOrNull()
+        if (epoch != null && epoch > 1_000_000_000L) {
+            return epoch * 1000L < System.currentTimeMillis()
+        }
+        val isoMatch = Regex("""(\d{4})-(\d{2})-(\d{2})""").find(cleaned)
+        if (isoMatch != null) {
+            val y = isoMatch.groupValues[1].toIntOrNull() ?: return false
+            val m = isoMatch.groupValues[2].toIntOrNull() ?: return false
+            val d = isoMatch.groupValues[3].toIntOrNull() ?: return false
+            val cal = java.util.Calendar.getInstance()
+            cal.set(y, (m - 1).coerceIn(0, 11), d.coerceIn(1, 31), 23, 59, 59)
+            return cal.timeInMillis < System.currentTimeMillis()
+        }
+        return false
     }
 
     suspend fun getOrCreateSession(playlist: PlaylistEntity): StalkerSession {
@@ -353,10 +656,12 @@ object StalkerClient {
         return if (trimmed.startsWith("/")) "$origin$trimmed" else "$origin/$trimmed"
     }
 
-    private fun getJson(url: String, headers: Map<String, String>): String {
-        val reqBuilder = Request.Builder().url(url)
+    private fun getJson(url: String, headers: Map<String, String>, client: OkHttpClient = HttpClients.apiClient): String {
+        val (effectiveUrl, hostHeader) = MagHostFailover.applyPinToHttpRequest(url)
+        val reqBuilder = Request.Builder().url(effectiveUrl)
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        HttpClients.apiClient.newCall(reqBuilder.build()).execute().use { resp ->
+        if (!hostHeader.isNullOrBlank()) reqBuilder.header("Host", hostHeader)
+        client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("MAG HTTP ${resp.code}")
             return resp.body?.string().orEmpty()
         }

@@ -10,6 +10,7 @@ data class ProfileEntity(
     val name: String,
     val isChild: Boolean = false,
     val pinHash: String = "",
+    val recoveryCodeHash: String = "",
     val themeId: String = "netflix",
     val tvLayout: String = "columns",
     val tvPreviewEnabled: Boolean = true,

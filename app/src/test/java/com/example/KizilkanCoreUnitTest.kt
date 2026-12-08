@@ -425,6 +425,38 @@ class KizilkanCoreUnitTest {
             dir.magDnsCandidate("http://fresh.mag.tv:25461", "http://dead.mag.tv:8080/c/")
         )
     }
+
+    @Test
+    fun xtreamFromM3uDetector_andM3uFallbackCandidates() {
+        val resolver = com.example.data.iptv.ServerCodeResolver
+
+        // Standard get.php with HTML &amp; entity + URL-encoded password
+        val getPhp = resolver.extractXtreamFromM3uUrl(
+            "https://panel.demo.tv:8443/get.php?username=ali_tr&amp;password=p%40ss123&amp;type=m3u_plus&amp;output=ts"
+        )
+        assertEquals("https://panel.demo.tv:8443", getPhp?.host)
+        assertEquals("ali_tr", getPhp?.username)
+        assertEquals("p@ss123", getPhp?.password)
+
+        // Path-based Xtream M3U URL
+        val pathBased = resolver.extractXtreamFromM3uUrl("http://stream.demo.tv:8080/playlist/user9/pass9/m3u_plus")
+        assertEquals("http://stream.demo.tv:8080", pathBased?.host)
+        assertEquals("user9", pathBased?.username)
+        assertEquals("pass9", pathBased?.password)
+
+        // Plain non-Xtream M3U URL must NOT trigger Xtream prompt
+        assertEquals(null, resolver.extractXtreamFromM3uUrl("https://cdn.example.com/lists/free_tv.m3u8"))
+
+        // HTTP 520 fallback candidates include lighter type=m3u, http scheme swap, and backup host
+        val candidates = com.example.data.iptv.CatalogRepository.buildM3uCandidateUrls(
+            primaryUrl = "https://panel.demo.tv/get.php?username=u1&amp;password=p1&amp;type=m3u_plus",
+            backupHosts = listOf("http://backup.demo.tv:8080")
+        )
+        assertTrue(candidates.any { it.contains("type=m3u_plus") && !it.contains("&amp;") })
+        assertTrue(candidates.any { it.endsWith("type=m3u") })
+        assertTrue(candidates.any { it.startsWith("http://panel.demo.tv/") })
+        assertTrue(candidates.any { it.startsWith("http://backup.demo.tv:8080/get.php") })
+    }
 }
 
 

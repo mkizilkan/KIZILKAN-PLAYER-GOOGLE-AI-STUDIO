@@ -156,16 +156,70 @@ object ServerCodeResolver {
         return arr.toString()
     }
 
+    fun sanitizeM3uUrl(rawUrl: String): String {
+        return rawUrl
+            .trim()
+            .replace("&amp;", "&", ignoreCase = true)
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace(" ", "%20")
+    }
+
+    /**
+     * Detects whether a pasted M3U URL points to an Xtream Codes compatible panel:
+     * - get.php?username=...&password=... (or user=/pass=)
+     * - player_api.php / panel_api.php / xmltv.php with username & password
+     * - path-based Xtream M3U links (/playlist/USER/PASS/..., /m3u/USER/PASS, /get/USER/PASS)
+     */
+    fun extractXtreamFromM3uUrl(rawUrl: String): ResolvedServerCode? {
+        val cleaned = sanitizeM3uUrl(rawUrl)
+        if (!cleaned.startsWith("http://", ignoreCase = true) && !cleaned.startsWith("https://", ignoreCase = true)) {
+            return null
+        }
+        parseXtreamGetUrl(cleaned)?.let { return it }
+
+        // Path-based Xtream M3U URLs (e.g. http://host:8080/playlist/user/pass/m3u_plus or /m3u/user/pass)
+        val pathRegex = Regex(
+            """^(https?://[^/?#]+)/(?:playlist|m3u|m3u_plus|get)/([^/?#]+)/([^/?#]+)(?:/[^?#]*)?(?:\?.*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        val m = pathRegex.find(cleaned) ?: return null
+        val host = m.groupValues[1].trimEnd('/')
+        val user = decodeUrlComponent(m.groupValues[2])
+        val pass = decodeUrlComponent(m.groupValues[3])
+        if (user.isBlank() || pass.isBlank()) return null
+        return ResolvedServerCode(
+            kind = "xtream",
+            displayName = extractHostLabel(host),
+            host = host,
+            username = user,
+            password = pass,
+            m3uUrl = cleaned
+        )
+    }
+
     private fun parseXtreamGetUrl(url: String): ResolvedServerCode? {
         return runCatching {
-            val uri = URI(url)
+            val cleaned = sanitizeM3uUrl(url)
+            val uri = URI(cleaned)
+            val path = (uri.rawPath ?: "").lowercase()
             val query = uri.rawQuery ?: return null
             val params = query.split("&").mapNotNull { kv ->
                 val parts = kv.split("=", limit = 2)
-                if (parts.size == 2) parts[0].lowercase() to parts[1] else null
+                if (parts.size == 2) parts[0].lowercase().trim() to decodeUrlComponent(parts[1]) else null
             }.toMap()
-            val user = params["username"] ?: return null
-            val pass = params["password"] ?: return null
+            val user = (params["username"] ?: params["user"]).orEmpty().trim()
+            val pass = (params["password"] ?: params["pass"]).orEmpty().trim()
+            if (user.isBlank() || pass.isBlank()) return null
+
+            val isXtreamEndpoint = path.contains("get.php") ||
+                path.contains("player_api.php") ||
+                path.contains("panel_api.php") ||
+                path.contains("xmltv.php") ||
+                params.containsKey("type") && (params["type"].orEmpty().contains("m3u", ignoreCase = true)) ||
+                params.containsKey("output")
+            if (!isXtreamEndpoint) return null
+
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
             val host = "${uri.scheme}://${uri.host}$portPart"
             ResolvedServerCode(
@@ -173,9 +227,16 @@ object ServerCodeResolver {
                 displayName = extractHostLabel(host),
                 host = host,
                 username = user,
-                password = pass
+                password = pass,
+                m3uUrl = cleaned
             )
         }.getOrNull()
+    }
+
+    private fun decodeUrlComponent(raw: String): String {
+        return runCatching {
+            java.net.URLDecoder.decode(raw, "UTF-8")
+        }.getOrDefault(raw)
     }
 
     private fun tryDecodeBase64Payload(input: String): String? {

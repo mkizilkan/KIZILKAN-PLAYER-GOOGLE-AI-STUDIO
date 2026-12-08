@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -328,7 +329,11 @@ fun ProfileSelectScreen(
     activeProfileId: String,
     onClose: () -> Unit,
     onSelectProfile: (String) -> Unit,
-    onCreateProfile: (String, Boolean) -> Unit,
+    onCreateProfile: (name: String, isChild: Boolean, pin: String?) -> Unit,
+    onSetProfilePin: (profileId: String, newPin: String) -> Unit = { _, _ -> },
+    onRemoveProfilePin: (profileId: String) -> Unit = {},
+    onVerifyProfilePin: (ProfileEntity, String) -> Boolean = { _, _ -> true },
+    onVerifyProfileRecoveryCode: (ProfileEntity, String) -> Boolean = { _, _ -> false },
     onDeleteProfile: (String) -> Unit
 ) {
     BackHandler { onClose() }
@@ -338,7 +343,12 @@ fun ProfileSelectScreen(
     }
     val palette = LocalKizilkanPalette.current
     var newName by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var newPinError by remember { mutableStateOf("") }
     var isChild by remember { mutableStateOf(false) }
+
+    var unlockTarget by remember { mutableStateOf<Pair<ProfileEntity, String>?>(null) } // profile to action ("switch" | "manage_pin" | "delete")
+    var pinManageTarget by remember { mutableStateOf<ProfileEntity?>(null) }
 
     val avatarColors = listOf(Color(0xFFE50914), Color(0xFF0072D2), Color(0xFF10B981), Color(0xFFF59E0B), Color(0xFF8B5CF6))
 
@@ -358,28 +368,33 @@ fun ProfileSelectScreen(
             }
 
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 140.dp),
+                columns = GridCells.Adaptive(minSize = 152.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 items(profiles, key = { it.id }) { prof ->
                     val active = prof.id == activeProfileId
+                    val isLocked = prof.pinHash.isNotBlank()
                     val color = avatarColors[Math.floorMod(prof.id.hashCode(), avatarColors.size)]
                     Card(
                         colors = CardDefaults.cardColors(containerColor = if (active) palette.primarySoft else palette.surface),
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .clickable {
-                                onSelectProfile(prof.id)
-                                onClose()
+                                if (isLocked && !active) {
+                                    unlockTarget = prof to "switch"
+                                } else {
+                                    onSelectProfile(prof.id)
+                                    onClose()
+                                }
                             }
                             .testTag("profile_card_${prof.id}")
                     ) {
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(18.dp),
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Box(
                                 modifier = Modifier.size(64.dp).clip(CircleShape).background(color),
@@ -394,21 +409,46 @@ fun ProfileSelectScreen(
                             }
                             Text(prof.name, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold)
                             Text(
-                                if (prof.isChild) "Çocuk Profili" else if (active) "Aktif Profil" else "Standart",
+                                buildString {
+                                    append(if (prof.isChild) "Çocuk Profili" else if (active) "Aktif Profil" else "Standart")
+                                    if (isLocked) append(" • Şifreli")
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.textSecondary
+                                color = if (isLocked) palette.secondary else palette.textSecondary
                             )
-                            if (prof.id != "default" && profiles.size > 1) {
-                                IconButton(onClick = { onDeleteProfile(prof.id) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Profili Sil", tint = palette.danger, modifier = Modifier.size(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (isLocked) {
+                                            unlockTarget = prof to "manage_pin"
+                                        } else {
+                                            pinManageTarget = prof
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("profile_pin_btn_${prof.id}")
+                                ) {
+                                    Text(if (isLocked) "Şifre" else "Şifre Koy", style = MaterialTheme.typography.labelSmall)
+                                }
+                                if (prof.id != "default" && profiles.size > 1) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isLocked) unlockTarget = prof to "delete" else onDeleteProfile(prof.id)
+                                        },
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Profili Sil", tint = palette.danger, modifier = Modifier.size(18.dp))
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(14.dp)) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(14.dp)) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
@@ -421,14 +461,41 @@ fun ProfileSelectScreen(
                         Button(
                             onClick = {
                                 if (newName.isNotBlank()) {
-                                    onCreateProfile(newName.trim(), isChild)
+                                    if (newPin.isNotBlank()) {
+                                        val err = com.example.data.security.ProfileSecurityManager.pinValidationError(newPin)
+                                        if (err != null) {
+                                            newPinError = err
+                                            return@Button
+                                        }
+                                    }
+                                    onCreateProfile(newName.trim(), isChild, newPin.trim().ifBlank { null })
                                     newName = ""
+                                    newPin = ""
+                                    newPinError = ""
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary)
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            modifier = Modifier.testTag("profile_create_btn")
                         ) {
                             Icon(Icons.Default.PersonAdd, contentDescription = "Profil Ekle")
                         }
+                    }
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { raw ->
+                            newPin = raw.filter { it in '0'..'9' }.take(com.example.data.security.ProfileSecurityManager.MAX_PIN_LENGTH)
+                            newPinError = ""
+                        },
+                        label = { Text("Profil Şifresi (İsteğe bağlı, 4–12 rakam)") },
+                        singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("profile_new_pin_input")
+                    )
+                    if (newPinError.isNotBlank()) {
+                        Text(newPinError, style = MaterialTheme.typography.labelSmall, color = palette.danger)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -440,7 +507,45 @@ fun ProfileSelectScreen(
                     }
                 }
             }
+                }
+            }
         }
+    }
+
+    unlockTarget?.let { (prof, action) ->
+        ProfilePinUnlockDialog(
+            profile = prof,
+            actionTitle = when (action) {
+                "manage_pin" -> "Şifre Ayarları"
+                "delete" -> "Profili Sil"
+                else -> "Profile Geçiş"
+            },
+            onVerifyPin = { input -> onVerifyProfilePin(prof, input) },
+            onVerifyRecoveryCode = { input -> onVerifyProfileRecoveryCode(prof, input) },
+            onUnlocked = {
+                unlockTarget = null
+                when (action) {
+                    "switch" -> {
+                        onSelectProfile(prof.id)
+                        onClose()
+                    }
+                    "manage_pin" -> pinManageTarget = prof
+                    "delete" -> onDeleteProfile(prof.id)
+                }
+            },
+            onResetPinWithNew = { freshPin -> onSetProfilePin(prof.id, freshPin) },
+            onRemovePin = { onRemoveProfilePin(prof.id) },
+            onDismiss = { unlockTarget = null }
+        )
+    }
+
+    pinManageTarget?.let { prof ->
+        ProfilePinManageDialog(
+            profile = prof,
+            onSetPin = { freshPin -> onSetProfilePin(prof.id, freshPin) },
+            onRemovePin = { onRemoveProfilePin(prof.id) },
+            onDismiss = { pinManageTarget = null }
+        )
     }
 }
 

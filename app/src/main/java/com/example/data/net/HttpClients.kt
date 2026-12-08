@@ -2,6 +2,7 @@ package com.example.data.net
 
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -9,6 +10,13 @@ import java.util.concurrent.TimeUnit
 
 object HttpClients {
     const val DEFAULT_UA = "KIZILKANPlayer/19.0 (Linux; Android)"
+
+    val M3U_FALLBACK_UAS = listOf(
+        "IPTVSmartersPro",
+        "VLC/3.0.20 LibVLC/3.0.20",
+        "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "Lavf/60.16.100"
+    )
 
     private val sharedPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
 
@@ -18,6 +26,31 @@ object HttpClients {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** Dedicated M3U downloader forcing HTTP/1.1 + generous read timeout to prevent Cloudflare HTTP 520 mismatches. */
+    val m3uHttp1Client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    val m3uDownloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(sharedPool)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)

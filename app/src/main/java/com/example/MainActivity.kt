@@ -186,6 +186,10 @@ private fun KizilkanAppRoot(
     val customGroups by viewModel.customGroups.collectAsStateWithLifecycle()
     val customGroupMemberships by viewModel.customGroupMemberships.collectAsStateWithLifecycle()
     val isPlayerOpen by viewModel.isPlayerOpen.collectAsStateWithLifecycle()
+    val bulkMagState by viewModel.bulkMagState.collectAsStateWithLifecycle()
+    val bulkXtreamState by viewModel.bulkXtreamState.collectAsStateWithLifecycle()
+    val scanSessions by viewModel.scanSessions.collectAsStateWithLifecycle()
+    val oneTimeRecoveryCodeNotice by viewModel.oneTimeRecoveryCodeNotice.collectAsStateWithLifecycle()
 
     val isTvMode = when (settings.tvModeOverride) {
         TvModeOverride.TV -> true
@@ -381,6 +385,10 @@ private fun KizilkanAppRoot(
                         firebaseDiscoveryProgress = catalogState.firebaseDiscoveryProgress,
                         firebaseXtreamMatches = catalogState.firebaseXtreamMatches,
                         firebaseStbMatches = catalogState.firebaseStbMatches,
+                        bulkMagState = bulkMagState,
+                        bulkXtreamState = bulkXtreamState,
+                        scanSessions = scanSessions,
+                        workingProxyCount = proxies.count { it.isWorking },
                         onClose = { activeRoute = ActiveModalRoute.NONE },
                         onAddXtream = { n, h, u, p, b, hdr, epg ->
                             viewModel.addOrRefreshXtream(null, n, h, u, p, b, hdr, epg) { activeRoute = ActiveModalRoute.NONE }
@@ -391,8 +399,8 @@ private fun KizilkanAppRoot(
                         onImportM3uFile = { n, uri ->
                             viewModel.importM3uSafFile(n, uri) { activeRoute = ActiveModalRoute.NONE }
                         },
-                        onAddStalker = { n, portal, mac, prof, backups ->
-                            viewModel.addOrRefreshStalker(null, n, portal, mac, prof, backups) { activeRoute = ActiveModalRoute.NONE }
+                        onAddStalker = { n, portal, mac, prof, backups, scope ->
+                            viewModel.addOrRefreshStalker(null, n, portal, mac, prof, backups, scope) { activeRoute = ActiveModalRoute.NONE }
                         },
                         onLoadFirebaseDirectory = viewModel::loadFirebasePanelDirectory,
                         onUpdateFirebaseCodeSource = viewModel::setFirebaseCodeSourceUrl,
@@ -410,6 +418,29 @@ private fun KizilkanAppRoot(
                                 activeRoute = ActiveModalRoute.NONE
                             }
                         },
+                        onStartBulkMagScan = viewModel::startBulkMagScan,
+                        onToggleBulkMagPause = viewModel.bulkScanEngine::toggleMagPause,
+                        onStopBulkMag = viewModel::stopBulkMagScan,
+                        onToggleBulkMagCandidate = viewModel.bulkScanEngine::toggleMagCandidateSelection,
+                        onProceedBulkMagCandidates = viewModel::proceedBulkMagSelectedCandidates,
+                        onRetryUncertainBulkMag = viewModel::retryUncertainBulkMag,
+                        onToggleBulkMagResult = viewModel.bulkScanEngine::toggleMagResultSelection,
+                        onSelectAllAddableBulkMag = viewModel.bulkScanEngine::selectAllAddableMagResults,
+                        onImportSelectedBulkMag = { items ->
+                            viewModel.importSelectedBulkMagResults(items) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onStartBulkXtreamScan = viewModel::startBulkXtreamScan,
+                        onToggleBulkXtreamPause = viewModel.bulkScanEngine::toggleXtreamPause,
+                        onStopBulkXtream = viewModel::stopBulkXtreamScan,
+                        onRetryFailedBulkXtream = viewModel::retryFailedBulkXtream,
+                        onToggleBulkXtreamResult = viewModel.bulkScanEngine::toggleXtreamResultSelection,
+                        onSelectAllActiveBulkXtream = viewModel.bulkScanEngine::selectAllActiveXtreamResults,
+                        onImportSelectedBulkXtream = { items ->
+                            viewModel.importSelectedBulkXtreamResults(items) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onResumeScanSession = viewModel::resumeScanSession,
+                        onDeleteScanSession = viewModel::deleteScanSession,
+                        onShowMessage = viewModel::showToast,
                         onCancelImport = viewModel::cancelActiveImport,
                         onDeletePlaylist = viewModel::deletePlaylist,
                         onEditPlaylist = { pl ->
@@ -514,6 +545,10 @@ private fun KizilkanAppRoot(
                         onClose = { activeRoute = ActiveModalRoute.NONE },
                         onSelectProfile = viewModel::switchProfile,
                         onCreateProfile = viewModel::createProfile,
+                        onSetProfilePin = viewModel::setOrChangeProfilePin,
+                        onRemoveProfilePin = viewModel::removeProfilePin,
+                        onVerifyProfilePin = viewModel::verifyProfilePin,
+                        onVerifyProfileRecoveryCode = viewModel::verifyProfileRecoveryCode,
                         onDeleteProfile = viewModel::deleteProfile
                     )
                 }
@@ -739,6 +774,15 @@ private fun KizilkanAppRoot(
                 ParentalPinModal(
                     onVerify = viewModel::verifyParentalPin,
                     onDismiss = viewModel::dismissPinDialog
+                )
+            }
+
+            // One-time 10-digit Profile Recovery Code Warning Modal
+            oneTimeRecoveryCodeNotice?.let { (profName, resetCode) ->
+                com.example.ui.screens.OneTimeRecoveryCodeDialog(
+                    profileName = profName,
+                    recoveryCode = resetCode,
+                    onDismissConfirmed = viewModel::dismissOneTimeRecoveryCodeNotice
                 )
             }
 

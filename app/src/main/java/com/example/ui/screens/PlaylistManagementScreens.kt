@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -46,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +65,8 @@ import com.example.data.db.PlaylistEntity
 import com.example.data.iptv.DuplicateAccountGroup
 import com.example.data.iptv.ImportProgress
 import com.example.data.iptv.LinkTestResult
+import com.example.data.iptv.ResolvedServerCode
+import com.example.data.iptv.ServerCodeResolver
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.RemoteKeyDispatcher
 
@@ -73,7 +77,7 @@ fun AddPlaylistScreen(
     duplicateGroups: List<DuplicateAccountGroup>,
     isImporting: Boolean,
     importProgress: ImportProgress?,
-    bulkAccountAddEnabled: Boolean = false,
+    bulkAccountAddEnabled: Boolean = true,
     firebaseCodeSourceUrl: String = com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
     firebaseDirectory: List<com.example.data.iptv.DirectoryPanel> = emptyList(),
     isLoadingFirebaseDirectory: Boolean = false,
@@ -81,11 +85,15 @@ fun AddPlaylistScreen(
     firebaseDiscoveryProgress: com.example.data.iptv.DiscoveryProgress? = null,
     firebaseXtreamMatches: List<com.example.data.iptv.XtreamDiscoveryMatch> = emptyList(),
     firebaseStbMatches: List<com.example.data.iptv.StbDiscoveryMatch> = emptyList(),
+    bulkMagState: com.example.data.scan.MagBulkUiState = com.example.data.scan.MagBulkUiState(),
+    bulkXtreamState: com.example.data.scan.XtreamBulkUiState = com.example.data.scan.XtreamBulkUiState(),
+    scanSessions: List<com.example.data.db.ScanSessionEntity> = emptyList(),
+    workingProxyCount: Int = 0,
     onClose: () -> Unit,
     onAddXtream: (name: String, host: String, user: String, pass: String, backups: List<String>, headers: Map<String, String>, epgUrl: String) -> Unit,
     onAddM3uUrl: (name: String, url: String, backups: List<String>, headers: Map<String, String>, epgUrl: String) -> Unit,
     onImportM3uFile: (name: String, uri: Uri) -> Unit,
-    onAddStalker: (name: String, portal: String, mac: String, profile: String, backups: List<String>) -> Unit,
+    onAddStalker: (name: String, portal: String, mac: String, profile: String, backups: List<String>, scope: com.example.data.iptv.MagDiscoveryScope) -> Unit,
     onLoadFirebaseDirectory: (Boolean) -> Unit = {},
     onUpdateFirebaseCodeSource: (String) -> Unit = {},
     onStartFirebaseXtreamDiscovery: (
@@ -112,6 +120,43 @@ fun AddPlaylistScreen(
     onCancelFirebaseDiscovery: () -> Unit = {},
     onConfirmFirebaseXtreamMatch: (com.example.data.iptv.XtreamDiscoveryMatch, String, String, String) -> Unit = { _, _, _, _ -> },
     onConfirmFirebaseStbMatch: (com.example.data.iptv.StbDiscoveryMatch, String) -> Unit = { _, _ -> },
+    onStartBulkMagScan: (
+        portals: List<String>,
+        macs: List<String>,
+        explicitPairs: List<Pair<String, String>>,
+        scope: com.example.data.iptv.MagDiscoveryScope,
+        budget: com.example.data.iptv.MagBudgetProfile,
+        concurrency: Int,
+        manualSelection: Boolean,
+        useProxyPool: Boolean,
+        verifyFirstFrame: Boolean,
+        preferredProfile: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onToggleBulkMagPause: () -> Unit = {},
+    onStopBulkMag: () -> Unit = {},
+    onToggleBulkMagCandidate: (String) -> Unit = {},
+    onProceedBulkMagCandidates: () -> Unit = {},
+    onRetryUncertainBulkMag: () -> Unit = {},
+    onToggleBulkMagResult: (String) -> Unit = {},
+    onSelectAllAddableBulkMag: () -> Unit = {},
+    onImportSelectedBulkMag: (List<com.example.data.scan.MagBulkResultItem>) -> Unit = {},
+    onStartBulkXtreamScan: (
+        candidates: List<com.example.data.scan.XtreamBulkCandidate>,
+        selectedDirectoryHosts: List<String>,
+        concurrency: Int,
+        timeoutSec: Long,
+        useProxyPool: Boolean,
+        verifyFirstFrame: Boolean
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleBulkXtreamPause: () -> Unit = {},
+    onStopBulkXtream: () -> Unit = {},
+    onRetryFailedBulkXtream: () -> Unit = {},
+    onToggleBulkXtreamResult: (String) -> Unit = {},
+    onSelectAllActiveBulkXtream: () -> Unit = {},
+    onImportSelectedBulkXtream: (List<com.example.data.scan.XtreamBulkResultItem>) -> Unit = {},
+    onResumeScanSession: (com.example.data.db.ScanSessionEntity) -> Unit = {},
+    onDeleteScanSession: (String) -> Unit = {},
+    onShowMessage: (String) -> Unit = {},
     onCancelImport: () -> Unit,
     onDeletePlaylist: (String) -> Unit,
     onEditPlaylist: (PlaylistEntity) -> Unit = {},
@@ -138,6 +183,13 @@ fun AddPlaylistScreen(
     var epgUrl by remember { mutableStateOf("") }
     var serverCodeInput by remember { mutableStateOf("") }
     var serverCodeError by remember { mutableStateOf("") }
+    var pendingXtreamCandidate by remember { mutableStateOf<ResolvedServerCode?>(null) }
+    var pendingM3uBackups by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingM3uHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    val detectedXtreamFromM3u = remember(mode, hostOrUrl) {
+        if (mode == "m3u_url") ServerCodeResolver.extractXtreamFromM3uUrl(hostOrUrl) else null
+    }
 
     val m3uFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -151,7 +203,8 @@ fun AddPlaylistScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 20.dp)
+                    .testTag("add_playlist_lazy_list"),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
@@ -213,12 +266,26 @@ fun AddPlaylistScreen(
                     }
                 }
 
-                // Source Type Chips (Single-account flows active; Bulk is Settings-gated passive below)
+                // Resumable unfinished scan sessions banner
+                item {
+                    ResumableScanSessionsBanner(
+                        sessions = scanSessions,
+                        onResume = { sess ->
+                            mode = if (sess.scanType == "mag_bulk") "bulk_mag" else "bulk_xtream"
+                            onResumeScanSession(sess)
+                        },
+                        onDelete = onDeleteScanSession
+                    )
+                }
+
+                // Source Type Chips (Single & Bulk directly visible in Add Playlist)
                 item {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
                             "firebase_xtream" to "Firebase DNS (Xtream)",
                             "stalker" to "Tekli STB / MAG",
+                            "bulk_mag" to "Çoklu MAG (STB)",
+                            "bulk_xtream" to "Çoklu Xtream",
                             "xtream" to "Xtream (Manuel)",
                             "m3u_url" to "M3U URL",
                             "m3u_file" to "Dosya",
@@ -242,13 +309,15 @@ fun AddPlaylistScreen(
                 item {
                     Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(14.dp)) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = name,
-                                onValueChange = { name = it },
-                                label = { Text("Liste Adı (İsteğe bağlı)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth().testTag("input_playlist_name")
-                            )
+                            if (mode != "bulk_mag" && mode != "bulk_xtream") {
+                                OutlinedTextField(
+                                    value = name,
+                                    onValueChange = { name = it },
+                                    label = { Text("Liste Adı (İsteğe bağlı)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("input_playlist_name")
+                                )
+                            }
 
                             when (mode) {
                                 "xtream" -> {
@@ -282,6 +351,20 @@ fun AddPlaylistScreen(
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth().testTag("input_m3u_url")
                                     )
+                                    if (detectedXtreamFromM3u != null) {
+                                        Surface(
+                                            color = palette.primarySoft,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth().testTag("xtream_m3u_detected_hint")
+                                        ) {
+                                            Text(
+                                                text = "Xtream destekli M3U bağlantısı algılandı (${detectedXtreamFromM3u.host} • ${detectedXtreamFromM3u.username}). Eklerken Xtream hesabı seçeneği sunulacaktır.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.textPrimary,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    }
                                 }
                                 "m3u_file" -> {
                                     Button(
@@ -331,6 +414,40 @@ fun AddPlaylistScreen(
                                         onConfirmStbMatch = onConfirmFirebaseStbMatch
                                     )
                                 }
+                                "bulk_mag" -> {
+                                    BulkMagScanForm(
+                                        state = bulkMagState,
+                                        workingProxyCount = workingProxyCount,
+                                        isImporting = isImporting,
+                                        onStartScan = onStartBulkMagScan,
+                                        onTogglePause = onToggleBulkMagPause,
+                                        onStop = onStopBulkMag,
+                                        onToggleCandidate = onToggleBulkMagCandidate,
+                                        onProceedSelectedCandidates = onProceedBulkMagCandidates,
+                                        onRetryUncertain = onRetryUncertainBulkMag,
+                                        onToggleResultSelection = onToggleBulkMagResult,
+                                        onSelectAllAddable = onSelectAllAddableBulkMag,
+                                        onImportSelected = onImportSelectedBulkMag,
+                                        onShowMessage = onShowMessage
+                                    )
+                                }
+                                "bulk_xtream" -> {
+                                    BulkXtreamScanForm(
+                                        state = bulkXtreamState,
+                                        firebaseDirectory = firebaseDirectory,
+                                        workingProxyCount = workingProxyCount,
+                                        isImporting = isImporting,
+                                        onLoadFirebaseDirectory = onLoadFirebaseDirectory,
+                                        onStartScan = onStartBulkXtreamScan,
+                                        onTogglePause = onToggleBulkXtreamPause,
+                                        onStop = onStopBulkXtream,
+                                        onRetryFailed = onRetryFailedBulkXtream,
+                                        onToggleResultSelection = onToggleBulkXtreamResult,
+                                        onSelectAllActive = onSelectAllActiveBulkXtream,
+                                        onImportSelected = onImportSelectedBulkXtream,
+                                        onShowMessage = onShowMessage
+                                    )
+                                }
                                 "server_code" -> {
                                     OutlinedTextField(
                                         value = serverCodeInput,
@@ -351,7 +468,7 @@ fun AddPlaylistScreen(
                                             } else {
                                                 val display = name.ifBlank { resolved.displayName }
                                                 when (resolved.kind) {
-                                                    "stalker" -> onAddStalker(display, resolved.host, resolved.macAddress, "MAG254", emptyList())
+                                                    "stalker" -> onAddStalker(display, resolved.host, resolved.macAddress, "MAG254", emptyList(), com.example.data.iptv.MagDiscoveryScope.FALLBACK)
                                                     "m3u" -> onAddM3uUrl(display, resolved.m3uUrl.ifBlank { resolved.host }, emptyList(), emptyMap(), "")
                                                     else -> onAddXtream(display, resolved.host, resolved.username, resolved.password, emptyList(), emptyMap(), "")
                                                 }
@@ -397,7 +514,16 @@ fun AddPlaylistScreen(
                                         val headers = if (customUa.isNotBlank()) mapOf("User-Agent" to customUa.trim()) else emptyMap()
                                         when (mode) {
                                             "xtream" -> onAddXtream(name, hostOrUrl, username, password, backups, headers, epgUrl)
-                                            "m3u_url" -> onAddM3uUrl(name, hostOrUrl, backups, headers, epgUrl)
+                                            "m3u_url" -> {
+                                                val xtreamCandidate = ServerCodeResolver.extractXtreamFromM3uUrl(hostOrUrl)
+                                                if (xtreamCandidate != null) {
+                                                    pendingXtreamCandidate = xtreamCandidate
+                                                    pendingM3uBackups = backups
+                                                    pendingM3uHeaders = headers
+                                                } else {
+                                                    onAddM3uUrl(name, hostOrUrl, backups, headers, epgUrl)
+                                                }
+                                            }
                                         }
                                     },
                                     enabled = hostOrUrl.isNotBlank() && !isImporting,
@@ -413,10 +539,10 @@ fun AddPlaylistScreen(
                     }
                 }
 
-                // Passive-by-default Bulk Account Mode Gate (controlled from Settings)
+                // Quick Link Tester shortcut card (always accessible)
                 item {
                     BulkAccountModeCard(
-                        bulkEnabled = bulkAccountAddEnabled,
+                        bulkEnabled = true,
                         onOpenLinkTester = onOpenLinkTester,
                         onOpenSettings = onOpenSettings
                     )
@@ -553,6 +679,74 @@ fun AddPlaylistScreen(
                         }
                     }
                 }
+            }
+
+            // Xtream-Compatible M3U Detection Prompt Dialog
+            pendingXtreamCandidate?.let { candidate ->
+                AlertDialog(
+                    onDismissRequest = { pendingXtreamCandidate = null },
+                    containerColor = palette.surface,
+                    title = {
+                        Text(
+                            text = "Xtream Hesabı Olarak Eklemek İster misiniz?",
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Girdiğiniz M3U bağlantısı Xtream Codes destekli bir sunucu bilgisi içeriyor:",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textPrimary
+                            )
+                            Surface(
+                                color = palette.surfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("Sunucu: ${candidate.host}", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
+                                    Text("Kullanıcı: ${candidate.username}", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                                }
+                            }
+                            Text(
+                                text = "Xtream olarak eklerseniz kategoriler, film/dizi detayları ve EPG otomatik yüklenir; büyük M3U indirmelerindeki HTTP 520 hataları da önlenir.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val resolvedName = name.ifBlank { candidate.displayName }
+                                val backups = pendingM3uBackups
+                                val headers = pendingM3uHeaders
+                                pendingXtreamCandidate = null
+                                onAddXtream(resolvedName, candidate.host, candidate.username, candidate.password, backups, headers, epgUrl)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            modifier = Modifier.testTag("xtream_m3u_confirm_btn")
+                        ) {
+                            Text("Evet, Xtream Olarak Ekle")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                val backups = pendingM3uBackups
+                                val headers = pendingM3uHeaders
+                                pendingXtreamCandidate = null
+                                onAddM3uUrl(name, hostOrUrl, backups, headers, epgUrl)
+                            },
+                            modifier = Modifier.testTag("xtream_m3u_keep_m3u_btn")
+                        ) {
+                            Text("Hayır, M3U Olarak Ekle", color = palette.textSecondary)
+                        }
+                    },
+                    modifier = Modifier.testTag("xtream_m3u_prompt_dialog")
+                )
             }
         }
     }
