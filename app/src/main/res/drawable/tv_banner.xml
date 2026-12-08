@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="320"
+                android:endY="180"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear">
+                <item android:color="#190306" android:offset="0.0" />
+                <item android:color="#08080C" android:offset="0.6" />
+                <item android:color="#040406" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Accent diagonal stripe -->
+    <path
+        android:fillColor="#22E50914"
+        android:pathData="M190,0 L320,0 L320,180 L130,180 Z" />
+    <!-- Top crimson bar -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M0,0 L320,0 L320,5 L0,5 Z" />
+    <!-- Emblem K-Play mark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52,46 L68,46 L68,134 L52,134 Z" />
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M74,90 L124,48 L132,56 L92,90 L132,124 L124,132 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M104,76 L128,90 L104,104 Z" />
+    <!-- Minimal broadcast wave arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M168,66 A28,28 0 0,1 168,114"
+        android:strokeWidth="5"
+        android:strokeColor="#E50914"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M190,52 A46,46 0 0,1 190,128"
+        android:strokeWidth="5"
+        android:strokeColor="#AAFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M214,38 A64,64 0 0,1 214,142"
+        android:strokeWidth="4"
+        android:strokeColor="#44FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

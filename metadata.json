@@ -1,0 +1,6 @@
+{
+  "name": "KIZILKAN Player",
+  "description": "Saf Native Android (Telefon, Tablet, Android TV Box) IPTV, EPG, Canlı Timeshift ve Chromecast oynatıcı",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

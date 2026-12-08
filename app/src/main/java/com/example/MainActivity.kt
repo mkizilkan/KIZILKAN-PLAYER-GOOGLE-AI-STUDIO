@@ -1,0 +1,752 @@
+package com.example
+
+import android.app.PictureInPictureParams
+import android.app.UiModeManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import android.view.KeyEvent
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.db.MediaItemEntity
+import com.example.data.db.PlaylistEntity
+import com.example.data.prefs.ColoredKey
+import com.example.data.prefs.ColoredRemoteAction
+import com.example.data.prefs.TvLayoutMode
+import com.example.data.prefs.TvModeOverride
+import com.example.ui.mobile.MobileHomeScreen
+import com.example.ui.player.PlayerOverlay
+import com.example.ui.screens.AddPlaylistScreen
+import com.example.ui.screens.CatchupArchiveScreen
+import com.example.ui.screens.ChannelActionSheetDialog
+import com.example.ui.screens.CustomGroupDialog
+import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.EditPlaylistScreen
+import com.example.ui.screens.EpgTimelineScreen
+import com.example.ui.screens.GlobalSearchOverlay
+import com.example.ui.screens.HiddenManagerScreen
+import com.example.ui.screens.LinkTesterScreen
+import com.example.ui.screens.MediaCenterScreen
+import com.example.ui.screens.MediaDetailScreen
+import com.example.ui.screens.MultiViewScreen
+import com.example.ui.screens.ParentalPinModal
+import com.example.ui.screens.PlaylistSelectScreen
+import com.example.ui.screens.PlaylistTransferScreen
+import com.example.ui.screens.ProfileSelectScreen
+import com.example.ui.screens.ProxyAndHealthScreen
+import com.example.ui.screens.SettingsAndDiagnosticsScreen
+import com.example.ui.screens.StatsScreen
+import com.example.ui.screens.WelcomeWizardScreen
+import com.example.ui.theme.KizilkanTheme
+import com.example.ui.theme.LocalKizilkanPalette
+import com.example.ui.tv.LocalTvFocusMemory
+import com.example.ui.tv.RemoteKeyAction
+import com.example.ui.tv.RemoteKeyDispatcher
+import com.example.ui.tv.TvClassicHomeScreen
+import com.example.ui.tv.TvHomeScreen
+import com.example.ui.viewmodel.AppSection
+import com.example.ui.viewmodel.MainViewModel
+import com.example.util.ShortcutHelper
+
+enum class ActiveModalRoute {
+    NONE,
+    ADD_PLAYLIST,
+    PLAYLIST_SELECT,
+    EDIT_PLAYLIST,
+    HIDDEN_MANAGER,
+    DOWNLOADS,
+    LINK_TESTER,
+    SETTINGS,
+    EPG,
+    LOCAL_MEDIA,
+    PROFILE_SELECT,
+    STATS,
+    PROXY_HEALTH,
+    MULTI_VIEW,
+    CATCHUP_ARCHIVE,
+    WELCOME_WIZARD,
+    PLAYLIST_TRANSFER
+}
+
+class MainActivity : AppCompatActivity() {
+    private val viewModel: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val hardwareIsTv = detectTvDevice(this)
+        handleShortcutIntent(intent)
+
+        setContent {
+            KizilkanAppRoot(
+                viewModel = viewModel,
+                hardwareIsTv = hardwareIsTv,
+                onEnterPiP = { enterAppPiP() }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShortcutIntent(intent)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (viewModel.isPlayerOpen.value && !viewModel.playbackState.value.isCasting) {
+            enterAppPiP()
+        }
+    }
+
+    private fun enterAppPiP() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        val plId = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_PLAYLIST_ID).orEmpty()
+        val kind = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_KIND).orEmpty()
+        val itemId = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_ITEM_ID).orEmpty()
+        if (plId.isNotBlank() && kind.isNotBlank() && itemId.isNotBlank()) {
+            viewModel.openShortcutChannel(plId, kind, itemId)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (RemoteKeyDispatcher.onKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun detectTvDevice(context: Context): Boolean {
+        val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTvMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val hasLeanback = context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val noTouch = !context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        return isTvMode || hasLeanback || noTouch
+    }
+}
+
+@Composable
+private fun KizilkanAppRoot(
+    viewModel: MainViewModel,
+    hardwareIsTv: Boolean,
+    onEnterPiP: () -> Unit
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val profiles by viewModel.profiles.collectAsStateWithLifecycle()
+    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    val recent by viewModel.recent.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val proxies by viewModel.proxies.collectAsStateWithLifecycle()
+    val watchStats by viewModel.watchStats.collectAsStateWithLifecycle()
+    val activeOverrides by viewModel.activeOverrides.collectAsStateWithLifecycle()
+    val lastRefreshDiff by viewModel.lastRefreshDiff.collectAsStateWithLifecycle()
+    val catalogState by viewModel.catalogState.collectAsStateWithLifecycle()
+    val flightEvents by viewModel.flightEvents.collectAsStateWithLifecycle()
+    val customGroups by viewModel.customGroups.collectAsStateWithLifecycle()
+    val customGroupMemberships by viewModel.customGroupMemberships.collectAsStateWithLifecycle()
+    val isPlayerOpen by viewModel.isPlayerOpen.collectAsStateWithLifecycle()
+
+    val isTvMode = when (settings.tvModeOverride) {
+        TvModeOverride.TV -> true
+        TvModeOverride.MOBILE -> false
+        TvModeOverride.AUTO -> hardwareIsTv
+    }
+
+    var activeRoute by remember { mutableStateOf(ActiveModalRoute.NONE) }
+    var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var actionSheetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var groupDialogItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(catalogState.toastMessage) {
+        if (catalogState.toastMessage.isNotBlank()) {
+            snackbarHostState.showSnackbar(catalogState.toastMessage)
+            viewModel.clearToast()
+        }
+    }
+
+    // Global TV remote shortcuts (Guide, Last Channel, 0-9 direct channel jump, Colored R/G/Y/B keys)
+    LaunchedEffect(settings.coloredRemoteJson, isPlayerOpen) {
+        val colorMap = settings.coloredRemoteMap
+        fun dispatchColored(action: ColoredRemoteAction) {
+            when (action) {
+                ColoredRemoteAction.FAVORITE -> {
+                    if (isPlayerOpen) viewModel.toggleFavoriteForCurrentPlayback()
+                    else viewModel.showToast("Favori kısayolu yayın açıkken çalışır.")
+                }
+                ColoredRemoteAction.GUIDE -> {
+                    if (isPlayerOpen) viewModel.closePlayer()
+                    viewModel.selectSection(AppSection.LIVE)
+                    activeRoute = ActiveModalRoute.EPG
+                }
+                ColoredRemoteAction.LAST_CHANNEL -> viewModel.zapLastChannel()
+                ColoredRemoteAction.CONTROLS -> {
+                    if (!isPlayerOpen) activeRoute = ActiveModalRoute.SETTINGS
+                    else viewModel.showToast("Oynatıcı kontrolleri aktif.")
+                }
+                ColoredRemoteAction.STATS -> {
+                    if (isPlayerOpen) viewModel.closePlayer()
+                    activeRoute = ActiveModalRoute.STATS
+                }
+                ColoredRemoteAction.NONE -> Unit
+            }
+        }
+        RemoteKeyDispatcher.actions.collect { action ->
+            when (action) {
+                is RemoteKeyAction.Digit -> viewModel.onRemoteDigit(action.digit)
+                RemoteKeyAction.LastChannel -> viewModel.zapLastChannel()
+                RemoteKeyAction.Guide -> if (!isPlayerOpen) activeRoute = ActiveModalRoute.EPG
+                RemoteKeyAction.Menu -> if (!isPlayerOpen) activeRoute = ActiveModalRoute.SETTINGS
+                RemoteKeyAction.ColorRed -> dispatchColored(colorMap.actionFor(ColoredKey.RED))
+                RemoteKeyAction.ColorGreen -> dispatchColored(colorMap.actionFor(ColoredKey.GREEN))
+                RemoteKeyAction.ColorYellow -> dispatchColored(colorMap.actionFor(ColoredKey.YELLOW))
+                RemoteKeyAction.ColorBlue -> dispatchColored(colorMap.actionFor(ColoredKey.BLUE))
+                else -> Unit
+            }
+        }
+    }
+
+    val openCatchupFor: (MediaItemEntity?) -> Unit = { focusChannel ->
+        viewModel.loadArchiveChannels(focusChannel)
+        activeRoute = ActiveModalRoute.CATCHUP_ARCHIVE
+    }
+
+    CompositionLocalProvider(LocalTvFocusMemory provides viewModel.tvFocusMemory) {
+    KizilkanTheme(themeId = settings.themeId, isTvMode = isTvMode) {
+        val palette = LocalKizilkanPalette.current
+        Box(modifier = Modifier.fillMaxSize().background(palette.background)) {
+            // Base Home Layer: TV Box (TiviMate 4-zone or Classic Grid) vs Adaptive Mobile/Tablet UI
+            if (isTvMode) {
+                if (settings.tvLayoutMode == TvLayoutMode.CLASSIC) {
+                    TvClassicHomeScreen(
+                        state = catalogState,
+                        playlists = playlists,
+                        favorites = favorites,
+                        recent = recent,
+                        customGroups = customGroups,
+                        onSelectSection = viewModel::selectSection,
+                        onSelectCategory = viewModel::selectCategory,
+                        onPlayItem = viewModel::playMediaItem,
+                        onLongClickItem = { actionSheetItem = it },
+                        onPlayLibraryItem = viewModel::playFromLibraryState,
+                        onOpenSearch = viewModel::openSearch,
+                        onOpenAddPlaylist = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                        onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
+                        onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
+                        onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
+                        onOpenStats = { activeRoute = ActiveModalRoute.STATS },
+                        onOpenProfiles = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
+                        onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS },
+                        onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
+                        onOpenCatchupArchive = { openCatchupFor(null) },
+                        onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER }
+                    )
+                } else {
+                    TvHomeScreen(
+                        state = catalogState,
+                        playlists = playlists,
+                        favorites = favorites,
+                        recent = recent,
+                        customGroups = customGroups,
+                        previewEnabled = settings.tvPreviewEnabled,
+                        isFullscreenPlayerOpen = isPlayerOpen,
+                        onSelectSection = viewModel::selectSection,
+                        onSelectPlaylist = viewModel::selectPlaylist,
+                        onSelectCategory = viewModel::selectCategory,
+                        onPlayItem = viewModel::playMediaItem,
+                        onLongClickItem = { actionSheetItem = it },
+                        onPlayLibraryItem = viewModel::playFromLibraryState,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onOpenSearch = viewModel::openSearch,
+                        onOpenAddPlaylist = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                        onRefreshPlaylist = viewModel::refreshActivePlaylist,
+                        onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS },
+                        onOpenEpgScreen = {
+                            viewModel.selectSection(AppSection.LIVE)
+                            activeRoute = ActiveModalRoute.EPG
+                        },
+                        onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
+                        onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
+                        onOpenCatchupArchive = { openCatchupFor(null) },
+                        onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER }
+                    )
+                }
+            } else {
+                MobileHomeScreen(
+                    state = catalogState,
+                    playlists = playlists,
+                    favorites = favorites,
+                    recent = recent,
+                    customGroups = customGroups,
+                    onSelectSection = viewModel::selectSection,
+                    onSelectPlaylist = viewModel::selectPlaylist,
+                    onSelectCategory = viewModel::selectCategory,
+                    onPlayItem = viewModel::playMediaItem,
+                    onLongClickItem = { actionSheetItem = it },
+                    onPlayLibraryItem = viewModel::playFromLibraryState,
+                    onToggleFavorite = viewModel::toggleFavorite,
+                    onOpenSearch = viewModel::openSearch,
+                    onOpenAddPlaylist = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                    onRefreshPlaylist = viewModel::refreshActivePlaylist,
+                    onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS },
+                    onOpenEpgScreen = {
+                        viewModel.selectSection(AppSection.LIVE)
+                        activeRoute = ActiveModalRoute.EPG
+                    },
+                    onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
+                    onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
+                    onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
+                    onOpenStats = { activeRoute = ActiveModalRoute.STATS },
+                    onOpenProfiles = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
+                    onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
+                    onOpenCatchupArchive = { openCatchupFor(null) },
+                    onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER },
+                    refreshDiff = lastRefreshDiff,
+                    onDismissDiff = viewModel::dismissRefreshDiff
+                )
+            }
+
+            // First-Launch Welcome / Onboarding Wizard (shown automatically if no playlists & onboarding not yet done)
+            if (activeRoute == ActiveModalRoute.WELCOME_WIZARD ||
+                (!settings.onboardingCompleted && playlists.isEmpty() && activeRoute == ActiveModalRoute.NONE)
+            ) {
+                WelcomeWizardScreen(
+                    selectedThemeId = settings.themeId,
+                    onSelectTheme = viewModel::setTheme,
+                    onCompleteAndAddPlaylist = { name, pin, theme ->
+                        viewModel.completeWelcomeWizard(name, pin, theme)
+                        activeRoute = ActiveModalRoute.ADD_PLAYLIST
+                    },
+                    onSkipToHome = {
+                        viewModel.skipWelcomeWizard()
+                        activeRoute = ActiveModalRoute.NONE
+                    }
+                )
+            }
+
+            // Secondary Screens
+            when (activeRoute) {
+                ActiveModalRoute.ADD_PLAYLIST -> {
+                    AddPlaylistScreen(
+                        playlists = playlists,
+                        duplicateGroups = catalogState.duplicateGroups,
+                        isImporting = catalogState.isImporting,
+                        importProgress = catalogState.importProgress,
+                        bulkAccountAddEnabled = settings.bulkAccountAddEnabled,
+                        firebaseCodeSourceUrl = settings.firebaseCodeSourceUrl,
+                        firebaseDirectory = catalogState.firebaseDirectory,
+                        isLoadingFirebaseDirectory = catalogState.isLoadingFirebaseDirectory,
+                        isFirebaseDiscovering = catalogState.isFirebaseDiscovering,
+                        firebaseDiscoveryProgress = catalogState.firebaseDiscoveryProgress,
+                        firebaseXtreamMatches = catalogState.firebaseXtreamMatches,
+                        firebaseStbMatches = catalogState.firebaseStbMatches,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onAddXtream = { n, h, u, p, b, hdr, epg ->
+                            viewModel.addOrRefreshXtream(null, n, h, u, p, b, hdr, epg) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onAddM3uUrl = { n, u, b, hdr, epg ->
+                            viewModel.addOrRefreshM3uUrl(null, n, u, b, hdr, epg) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onImportM3uFile = { n, uri ->
+                            viewModel.importM3uSafFile(n, uri) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onAddStalker = { n, portal, mac, prof, backups ->
+                            viewModel.addOrRefreshStalker(null, n, portal, mac, prof, backups) { activeRoute = ActiveModalRoute.NONE }
+                        },
+                        onLoadFirebaseDirectory = viewModel::loadFirebasePanelDirectory,
+                        onUpdateFirebaseCodeSource = viewModel::setFirebaseCodeSourceUrl,
+                        onStartFirebaseXtreamDiscovery = viewModel::startFirebaseSingleXtreamDiscovery,
+                        onStartFirebaseStbDiscovery = viewModel::startFirebaseSingleStbDiscovery,
+                        onTogglePauseFirebaseDiscovery = viewModel::toggleFirebaseDiscoveryPause,
+                        onCancelFirebaseDiscovery = viewModel::cancelFirebaseDiscovery,
+                        onConfirmFirebaseXtreamMatch = { match, customName, user, pass ->
+                            viewModel.confirmAddFirebaseXtreamMatch(match, customName, user, pass) {
+                                activeRoute = ActiveModalRoute.NONE
+                            }
+                        },
+                        onConfirmFirebaseStbMatch = { match, customName ->
+                            viewModel.confirmAddFirebaseStbMatch(match, customName) {
+                                activeRoute = ActiveModalRoute.NONE
+                            }
+                        },
+                        onCancelImport = viewModel::cancelActiveImport,
+                        onDeletePlaylist = viewModel::deletePlaylist,
+                        onEditPlaylist = { pl ->
+                            editingPlaylist = pl
+                            activeRoute = ActiveModalRoute.EDIT_PLAYLIST
+                        },
+                        onAnalyzeDuplicates = viewModel::analyzeDuplicateAccounts,
+                        onMergeDuplicateGroup = viewModel::mergeDuplicateGroup,
+                        onOpenLinkTester = { activeRoute = ActiveModalRoute.LINK_TESTER },
+                        onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER },
+                        onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS }
+                    )
+                }
+                ActiveModalRoute.PLAYLIST_SELECT -> {
+                    PlaylistSelectScreen(
+                        playlists = playlists,
+                        activePlaylistId = catalogState.activePlaylistId,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onSelect = viewModel::selectPlaylist,
+                        onEdit = { pl ->
+                            editingPlaylist = pl
+                            activeRoute = ActiveModalRoute.EDIT_PLAYLIST
+                        },
+                        onRefresh = viewModel::refreshPlaylist,
+                        onDelete = viewModel::deletePlaylist,
+                        onAddNew = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                        onRunHealthCheck = { activeRoute = ActiveModalRoute.PROXY_HEALTH }
+                    )
+                }
+                ActiveModalRoute.EDIT_PLAYLIST -> {
+                    val target = editingPlaylist
+                    if (target != null) {
+                        EditPlaylistScreen(
+                            playlist = target,
+                            onClose = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
+                            onSave = { updated ->
+                                viewModel.savePlaylistEdits(updated)
+                                activeRoute = ActiveModalRoute.PLAYLIST_SELECT
+                            }
+                        )
+                    } else {
+                        activeRoute = ActiveModalRoute.NONE
+                    }
+                }
+                ActiveModalRoute.HIDDEN_MANAGER -> {
+                    HiddenManagerScreen(
+                        overrides = activeOverrides,
+                        categories = catalogState.categories.map { it.categoryName },
+                        parentalPin = "",
+                        onClose = { activeRoute = ActiveModalRoute.SETTINGS },
+                        onToggleCategoryHidden = viewModel::toggleCategoryHidden,
+                        onRenameTarget = viewModel::renameOverride,
+                        onDeleteOverride = viewModel::deleteOverride
+                    )
+                }
+                ActiveModalRoute.DOWNLOADS -> {
+                    DownloadsScreen(
+                        downloads = downloads,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onPause = viewModel.downloadManager::pause,
+                        onResume = viewModel.downloadManager::resume,
+                        onDelete = viewModel.downloadManager::delete,
+                        onPlayOffline = viewModel::playDownloadedItem
+                    )
+                }
+                ActiveModalRoute.LINK_TESTER -> {
+                    LinkTesterScreen(
+                        results = catalogState.linkTestResults,
+                        total = catalogState.linkTestTotal,
+                        isTesting = catalogState.isTestingLinks,
+                        onClose = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                        onStartTest = viewModel::runLinkTests,
+                        onStopTest = viewModel::stopLinkTests,
+                        onImportHit = viewModel::importHitResult
+                    )
+                }
+                ActiveModalRoute.EPG -> {
+                    EpgTimelineScreen(
+                        liveChannels = catalogState.items.filter { it.kind == "live" },
+                        selectedChannel = catalogState.epgSelectedChannel,
+                        timeline = catalogState.epgTimeline,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onRefreshEpg = viewModel::refreshEpg,
+                        onSelectChannel = viewModel::loadEpgTimeline,
+                        onPlayLive = viewModel::playMediaItem,
+                        onPlayCatchup = viewModel::playCatchupProgram
+                    )
+                }
+                ActiveModalRoute.LOCAL_MEDIA -> {
+                    MediaCenterScreen(
+                        files = catalogState.localFiles,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onAddFile = { viewModel.addLocalMediaEntry(it.uri, it.name, it.mimeType) },
+                        onPlayLocal = viewModel::playLocalMedia,
+                        onCastLocalPhoto = viewModel::castLocalPhoto
+                    )
+                }
+                ActiveModalRoute.PROFILE_SELECT -> {
+                    ProfileSelectScreen(
+                        profiles = profiles,
+                        activeProfileId = settings.activeProfileId,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onSelectProfile = viewModel::switchProfile,
+                        onCreateProfile = viewModel::createProfile,
+                        onDeleteProfile = viewModel::deleteProfile
+                    )
+                }
+                ActiveModalRoute.STATS -> {
+                    StatsScreen(
+                        stats = watchStats,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onClearStats = viewModel::clearWatchStats
+                    )
+                }
+                ActiveModalRoute.PROXY_HEALTH -> {
+                    ProxyAndHealthScreen(
+                        proxies = proxies,
+                        healthMap = catalogState.streamHealthMap,
+                        isTestingProxies = catalogState.isTestingProxies,
+                        isTestingHealth = catalogState.isTestingHealth,
+                        onClose = { activeRoute = ActiveModalRoute.SETTINGS },
+                        onImportProxies = viewModel::importProxies,
+                        onTestProxies = viewModel::testAllProxies,
+                        onClearProxies = viewModel::clearProxies,
+                        onRunStreamHealthCheck = viewModel::runStreamHealthCheck
+                    )
+                }
+                ActiveModalRoute.MULTI_VIEW -> {
+                    MultiViewScreen(
+                        playlists = playlists,
+                        activePlaylistId = catalogState.activePlaylistId,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onQueryChannels = viewModel::queryMultiViewChannels,
+                        onResolveSlot = viewModel::resolveMultiViewSlot,
+                        onExpandToFullscreen = { item ->
+                            activeRoute = ActiveModalRoute.NONE
+                            viewModel.playMediaItem(item)
+                        }
+                    )
+                }
+                ActiveModalRoute.CATCHUP_ARCHIVE -> {
+                    CatchupArchiveScreen(
+                        archiveChannels = catalogState.archiveChannels,
+                        selectedChannel = catalogState.epgSelectedChannel,
+                        programs = catalogState.epgTimeline,
+                        isLoading = catalogState.isLoadingCatchup,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onSelectChannel = viewModel::loadEpgTimeline,
+                        onRefreshEpg = viewModel::refreshEpg,
+                        onPlayLive = viewModel::playMediaItem,
+                        onPlayArchiveProgram = viewModel::playCatchupProgram
+                    )
+                }
+                ActiveModalRoute.SETTINGS -> {
+                    SettingsAndDiagnosticsScreen(
+                        settings = settings,
+                        profiles = profiles,
+                        flightEvents = flightEvents,
+                        driveConnected = catalogState.driveConnected,
+                        driveBackups = catalogState.driveBackups,
+                        isDriveBusy = catalogState.isDriveBusy,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onSetTheme = viewModel::setTheme,
+                        onSetTvMode = viewModel::setTvModeOverride,
+                        onSetTvLayout = viewModel::setTvLayout,
+                        onSetBuffer = viewModel::setBufferProfile,
+                        onSetEngine = viewModel::setPreferredEngine,
+                        onSetTimeshift = viewModel::setTimeshiftMode,
+                        onSetTvPreview = viewModel::setTvPreviewEnabled,
+                        onSetOpenLastChannel = viewModel::setOpenLastChannel,
+                        onSetColoredRemoteAction = viewModel::setColoredRemoteAction,
+                        onSwitchProfile = viewModel::switchProfile,
+                        onCreateProfile = viewModel::createProfile,
+                        onConfigureParental = viewModel::configureParental,
+                        onExportBackup = viewModel::exportEncryptedBackup,
+                        onRestoreBackup = { text, pass, sel -> viewModel.restoreEncryptedBackup(text, pass, sel) },
+                        onDriveAuthorized = viewModel::onDriveAuthorized,
+                        onRefreshDriveBackups = viewModel::refreshDriveBackups,
+                        onUploadBackupToDrive = viewModel::uploadEncryptedBackupToDrive,
+                        onRestoreBackupFromDrive = viewModel::restoreBackupFromDrive,
+                        onExportDiagnosticsMarkdown = { viewModel.flightRecorder.exportMarkdown() },
+                        onClearDiagnostics = { viewModel.flightRecorder.clear() },
+                        onShowMessage = viewModel::showToast,
+                        onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
+                        onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
+                        onOpenHiddenManager = { activeRoute = ActiveModalRoute.HIDDEN_MANAGER },
+                        onOpenStats = { activeRoute = ActiveModalRoute.STATS },
+                        onOpenProfileSelect = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
+                        onOpenProxyAndHealth = { activeRoute = ActiveModalRoute.PROXY_HEALTH },
+                        onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
+                        onOpenCatchupArchive = { openCatchupFor(null) },
+                        onOpenWelcomeWizard = { activeRoute = ActiveModalRoute.WELCOME_WIZARD },
+                        onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER },
+                        onSetBulkAccountAddEnabled = viewModel::setBulkAccountAddEnabled,
+                        onSetFirebaseCodeSourceUrl = viewModel::setFirebaseCodeSourceUrl
+                    )
+                }
+                ActiveModalRoute.PLAYLIST_TRANSFER -> {
+                    PlaylistTransferScreen(
+                        playlists = playlists,
+                        driveConnected = catalogState.driveConnected,
+                        driveTransferFiles = catalogState.driveTransferFiles,
+                        isDriveBusy = catalogState.isDriveBusy,
+                        onClose = { activeRoute = ActiveModalRoute.NONE },
+                        onImportTransferredItems = viewModel::importTransferredPlaylists,
+                        onDriveAuthorized = viewModel::onDriveAuthorized,
+                        onRefreshDriveInbox = viewModel::refreshDriveTransferInbox,
+                        onSendToDriveInbox = viewModel::sendPlaylistsToDriveInbox,
+                        onReceiveFromDriveInbox = viewModel::receivePlaylistsFromDriveInbox,
+                        onShowMessage = viewModel::showToast
+                    )
+                }
+                ActiveModalRoute.WELCOME_WIZARD, ActiveModalRoute.NONE -> Unit
+            }
+
+            // Movie / Series Detail Screen
+            catalogState.detailItem?.let { detailItem ->
+                MediaDetailScreen(
+                    item = detailItem,
+                    seriesDetail = catalogState.seriesDetail,
+                    vodDetail = catalogState.vodDetail,
+                    isLoading = catalogState.isLoadingDetail,
+                    onClose = viewModel::closeMediaDetail,
+                    onPlayMovie = viewModel::playMediaItem,
+                    onPlayEpisode = viewModel::playSeriesEpisode,
+                    onToggleFavorite = viewModel::toggleFavorite,
+                    onDownloadMovie = viewModel::downloadMovie,
+                    onDownloadEpisode = viewModel::downloadEpisode,
+                    onLaunchExternal = viewModel::launchExternalPlayerForItem
+                )
+            }
+
+            // Global Search Overlay (isolated from TV channel list to prevent focus traps)
+            if (catalogState.isSearchOpen) {
+                GlobalSearchOverlay(
+                    query = catalogState.searchQuery,
+                    results = catalogState.searchResults,
+                    onQueryChange = viewModel::updateSearchQuery,
+                    onSelect = { item ->
+                        viewModel.closeSearch()
+                        viewModel.playMediaItem(item)
+                    },
+                    onDismiss = viewModel::closeSearch
+                )
+            }
+
+            // Persistent Fullscreen Player Overlay
+            if (isPlayerOpen) {
+                PlayerOverlay(
+                    coordinator = viewModel.playbackCoordinator,
+                    liveChannels = catalogState.items.filter { it.kind == "live" },
+                    onClose = viewModel::closePlayer,
+                    onZapNext = { viewModel.zapChannel(1) },
+                    onZapPrev = { viewModel.zapChannel(-1) },
+                    onSetAspectMode = viewModel::setAspectRatio,
+                    onSetSleepTimer = viewModel::setSleepTimer,
+                    onEnterPiP = onEnterPiP,
+                    onLaunchExternalPlayer = viewModel::launchExternalPlayerForCurrent,
+                    onPinChannelShortcut = viewModel::pinCurrentChannelShortcut
+                )
+            }
+
+            // Numeric Channel Jump OSD Pill (0-9 remote digits)
+            if (catalogState.digitBuffer.isNotEmpty()) {
+                Surface(
+                    color = palette.primary,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(24.dp)
+                ) {
+                    Text(
+                        text = "CH ${catalogState.digitBuffer}",
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = Color.White
+                    )
+                }
+            }
+
+            // Long-press Channel Action Sheet Dialog
+            actionSheetItem?.let { item ->
+                val isFav = favorites.any {
+                    it.playlistId == item.playlistId && it.kind == item.kind && it.itemId == item.itemId
+                }
+                val memberCount = customGroupMemberships.count {
+                    it.playlistId == item.playlistId && it.kind == item.kind && it.itemId == item.itemId
+                }
+                ChannelActionSheetDialog(
+                    item = item,
+                    isFavorite = isFav,
+                    memberGroupCount = memberCount,
+                    onDismiss = { actionSheetItem = null },
+                    onPlay = { viewModel.playMediaItem(item) },
+                    onOpenEpg = {
+                        viewModel.loadEpgTimeline(item)
+                        activeRoute = ActiveModalRoute.EPG
+                    },
+                    onOpenCatchup = { openCatchupFor(item) },
+                    onToggleFavorite = { viewModel.toggleFavorite(item) },
+                    onOpenGroups = { groupDialogItem = item },
+                    onRename = { newName -> viewModel.renameMediaItem(item, newName) },
+                    onPinShortcut = { viewModel.pinChannelShortcut(item) },
+                    onLaunchExternal = { viewModel.launchExternalPlayerForItem(item) },
+                    onHideItem = { viewModel.hideMediaItem(item) }
+                )
+            }
+
+            // Custom Groups ("Gruplarım") Dialog
+            groupDialogItem?.let { item ->
+                val memberGroupIds = customGroupMemberships
+                    .filter { it.playlistId == item.playlistId && it.kind == item.kind && it.itemId == item.itemId }
+                    .map { it.groupId }
+                    .toSet()
+                CustomGroupDialog(
+                    itemName = item.name,
+                    allGroups = customGroups,
+                    memberGroupIds = memberGroupIds,
+                    onToggleGroup = { groupName -> viewModel.toggleItemInCustomGroup(item, groupName) },
+                    onDeleteGroup = viewModel::deleteCustomGroup,
+                    onDismiss = { groupDialogItem = null }
+                )
+            }
+
+            // Parental PIN Gate
+            if (catalogState.pendingPinAction != null) {
+                ParentalPinModal(
+                    onVerify = viewModel::verifyParentalPin,
+                    onDismiss = viewModel::dismissPinDialog
+                )
+            }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+            )
+        }
+    }
+    }
+}

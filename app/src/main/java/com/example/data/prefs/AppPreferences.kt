@@ -1,0 +1,266 @@
+package com.example.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.appPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "kizilkan_prefs")
+
+enum class TvModeOverride(val key: String, val label: String) {
+    AUTO("auto", "Otomatik"),
+    TV("tv", "Her Zaman TV Box"),
+    MOBILE("mobile", "Her Zaman Mobil");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: AUTO
+    }
+}
+
+enum class TvLayoutMode(val key: String, val label: String) {
+    COLUMNS("columns", "TiviMate Sütunlu"),
+    CLASSIC("classic", "Klasik Izgara");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: COLUMNS
+    }
+}
+
+enum class BufferProfile(
+    val key: String,
+    val label: String,
+    val playbackMs: Int,
+    val rebufferMs: Int,
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val mpvReadaheadSec: Double
+) {
+    FAST("fast", "Hızlı (Düşük Gecikme)", 350, 900, 1500, 12000, 0.45),
+    BALANCED("balanced", "Dengeli", 1200, 2500, 4000, 24000, 1.5),
+    STABLE("stable", "Kararlı (Zayıf Ağ)", 3200, 5000, 8000, 45000, 4.0);
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: FAST
+    }
+}
+
+enum class PreferredEngine(val key: String, val label: String) {
+    AUTO("auto", "Otomatik (Media3 → MPV)"),
+    MEDIA3("media3", "Media3 ExoPlayer"),
+    MPV("mpv", "LibMPV (Geniş Codec)");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: AUTO
+    }
+}
+
+enum class TimeshiftMode(val key: String, val label: String) {
+    ON_PAUSE("on_pause", "Duraklatınca Başlat"),
+    ALWAYS("always", "Her Zaman Kaydet"),
+    OFF("off", "Kapalı");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: ON_PAUSE
+    }
+}
+
+enum class AspectRatioMode(val key: String, val label: String) {
+    FIT("fit", "Sığdır"),
+    FILL("fill", "Doldur"),
+    ZOOM("zoom", "Yakınlaştır");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: FIT
+    }
+}
+
+enum class ColoredKey(val key: String, val label: String) {
+    RED("red", "Kırmızı"),
+    GREEN("green", "Yeşil"),
+    YELLOW("yellow", "Sarı"),
+    BLUE("blue", "Mavi")
+}
+
+enum class ColoredRemoteAction(val key: String, val label: String) {
+    FAVORITE("favorite", "Favori"),
+    GUIDE("guide", "EPG / Rehber"),
+    LAST_CHANNEL("lastChannel", "Son Kanal"),
+    CONTROLS("controls", "Kontroller"),
+    STATS("stats", "Yayın Bilgisi"),
+    NONE("none", "Atanmamış");
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k }
+    }
+}
+
+data class ColoredRemoteMap(
+    val red: ColoredRemoteAction = ColoredRemoteAction.FAVORITE,
+    val green: ColoredRemoteAction = ColoredRemoteAction.GUIDE,
+    val yellow: ColoredRemoteAction = ColoredRemoteAction.LAST_CHANNEL,
+    val blue: ColoredRemoteAction = ColoredRemoteAction.CONTROLS
+) {
+    fun actionFor(key: ColoredKey): ColoredRemoteAction = when (key) {
+        ColoredKey.RED -> red
+        ColoredKey.GREEN -> green
+        ColoredKey.YELLOW -> yellow
+        ColoredKey.BLUE -> blue
+    }
+
+    fun withKey(key: ColoredKey, action: ColoredRemoteAction): ColoredRemoteMap = when (key) {
+        ColoredKey.RED -> copy(red = action)
+        ColoredKey.GREEN -> copy(green = action)
+        ColoredKey.YELLOW -> copy(yellow = action)
+        ColoredKey.BLUE -> copy(blue = action)
+    }
+
+    fun toJson(): String =
+        """{"red":"${red.key}","green":"${green.key}","yellow":"${yellow.key}","blue":"${blue.key}"}"""
+
+    companion object {
+        private val fieldRegex = Regex(""""(red|green|yellow|blue)"\s*:\s*"([a-zA-Z0-9_]+)"""")
+
+        fun fromJson(raw: String): ColoredRemoteMap {
+            if (raw.isBlank()) return ColoredRemoteMap()
+            return runCatching {
+                val map = fieldRegex.findAll(raw).associate { it.groupValues[1] to it.groupValues[2] }
+                ColoredRemoteMap(
+                    red = ColoredRemoteAction.fromKey(map["red"]) ?: ColoredRemoteAction.FAVORITE,
+                    green = ColoredRemoteAction.fromKey(map["green"]) ?: ColoredRemoteAction.GUIDE,
+                    yellow = ColoredRemoteAction.fromKey(map["yellow"]) ?: ColoredRemoteAction.LAST_CHANNEL,
+                    blue = ColoredRemoteAction.fromKey(map["blue"]) ?: ColoredRemoteAction.CONTROLS
+                )
+            }.getOrDefault(ColoredRemoteMap())
+        }
+    }
+}
+
+data class UserSettings(
+    val activeProfileId: String = "default",
+    val activePlaylistId: String = "",
+    val tvModeOverride: TvModeOverride = TvModeOverride.AUTO,
+    val tvLayoutMode: TvLayoutMode = TvLayoutMode.COLUMNS,
+    val bufferProfile: BufferProfile = BufferProfile.FAST,
+    val preferredEngine: PreferredEngine = PreferredEngine.AUTO,
+    val timeshiftMode: TimeshiftMode = TimeshiftMode.ON_PAUSE,
+    val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
+    val openLastChannelOnStart: Boolean = false,
+    val lastChannelPlaylistId: String = "",
+    val lastChannelKind: String = "live",
+    val lastChannelItemId: String = "",
+    val parentalEnabled: Boolean = false,
+    val parentalPinHash: String = "",
+    val parentalBlockedKeywords: String = "adult,xxx,18+,erotic,porno",
+    val sleepTimerMinutes: Int = 0,
+    val defaultUserAgent: String = "KIZILKANPlayer/19.0 (Android)",
+    val themeId: String = "netflix",
+    val tvPreviewEnabled: Boolean = true,
+    val onboardingCompleted: Boolean = false,
+    val coloredRemoteJson: String = "",
+    val tvLastFocusKey: String = "",
+    val googleDriveClientId: String = "",
+    val bulkAccountAddEnabled: Boolean = false,
+    val firebaseCodeSourceUrl: String = com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE
+) {
+    val coloredRemoteMap: ColoredRemoteMap
+        get() = ColoredRemoteMap.fromJson(coloredRemoteJson)
+}
+
+class AppPreferences(private val context: Context) {
+    private object Keys {
+        val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
+        val ACTIVE_PLAYLIST_ID = stringPreferencesKey("active_playlist_id")
+        val TV_MODE_OVERRIDE = stringPreferencesKey("tv_mode_override")
+        val TV_LAYOUT_MODE = stringPreferencesKey("tv_layout_mode")
+        val BUFFER_PROFILE = stringPreferencesKey("buffer_profile")
+        val PREFERRED_ENGINE = stringPreferencesKey("preferred_engine")
+        val TIMESHIFT_MODE = stringPreferencesKey("timeshift_mode")
+        val ASPECT_RATIO_MODE = stringPreferencesKey("aspect_ratio_mode")
+        val OPEN_LAST_CHANNEL = booleanPreferencesKey("open_last_channel")
+        val LAST_CHANNEL_PLAYLIST = stringPreferencesKey("last_channel_playlist")
+        val LAST_CHANNEL_KIND = stringPreferencesKey("last_channel_kind")
+        val LAST_CHANNEL_ITEM = stringPreferencesKey("last_channel_item")
+        val PARENTAL_ENABLED = booleanPreferencesKey("parental_enabled")
+        val PARENTAL_PIN_HASH = stringPreferencesKey("parental_pin_hash")
+        val PARENTAL_KEYWORDS = stringPreferencesKey("parental_keywords")
+        val SLEEP_TIMER_MIN = intPreferencesKey("sleep_timer_min")
+        val DEFAULT_UA = stringPreferencesKey("default_ua")
+        val THEME_ID = stringPreferencesKey("theme_id")
+        val TV_PREVIEW_ENABLED = booleanPreferencesKey("tv_preview_enabled")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val COLORED_REMOTE_JSON = stringPreferencesKey("colored_remote_json")
+        val TV_LAST_FOCUS_KEY = stringPreferencesKey("tv_last_focus_key")
+        val GOOGLE_DRIVE_CLIENT_ID = stringPreferencesKey("google_drive_client_id")
+        val BULK_ACCOUNT_ADD_ENABLED = booleanPreferencesKey("bulk_account_add_enabled")
+        val FIREBASE_CODE_SOURCE_URL = stringPreferencesKey("firebase_code_source_url")
+    }
+
+    private fun readFrom(p: Preferences): UserSettings = UserSettings(
+        activeProfileId = p[Keys.ACTIVE_PROFILE_ID] ?: "default",
+        activePlaylistId = p[Keys.ACTIVE_PLAYLIST_ID] ?: "",
+        tvModeOverride = TvModeOverride.fromKey(p[Keys.TV_MODE_OVERRIDE]),
+        tvLayoutMode = TvLayoutMode.fromKey(p[Keys.TV_LAYOUT_MODE]),
+        bufferProfile = BufferProfile.fromKey(p[Keys.BUFFER_PROFILE]),
+        preferredEngine = PreferredEngine.fromKey(p[Keys.PREFERRED_ENGINE]),
+        timeshiftMode = TimeshiftMode.fromKey(p[Keys.TIMESHIFT_MODE]),
+        aspectRatioMode = AspectRatioMode.fromKey(p[Keys.ASPECT_RATIO_MODE]),
+        openLastChannelOnStart = p[Keys.OPEN_LAST_CHANNEL] ?: false,
+        lastChannelPlaylistId = p[Keys.LAST_CHANNEL_PLAYLIST] ?: "",
+        lastChannelKind = p[Keys.LAST_CHANNEL_KIND] ?: "live",
+        lastChannelItemId = p[Keys.LAST_CHANNEL_ITEM] ?: "",
+        parentalEnabled = p[Keys.PARENTAL_ENABLED] ?: false,
+        parentalPinHash = p[Keys.PARENTAL_PIN_HASH] ?: "",
+        parentalBlockedKeywords = p[Keys.PARENTAL_KEYWORDS] ?: "adult,xxx,18+,erotic,porno",
+        sleepTimerMinutes = p[Keys.SLEEP_TIMER_MIN] ?: 0,
+        defaultUserAgent = p[Keys.DEFAULT_UA] ?: "KIZILKANPlayer/19.0 (Android)",
+        themeId = p[Keys.THEME_ID] ?: "netflix",
+        tvPreviewEnabled = p[Keys.TV_PREVIEW_ENABLED] ?: true,
+        onboardingCompleted = p[Keys.ONBOARDING_COMPLETED] ?: false,
+        coloredRemoteJson = p[Keys.COLORED_REMOTE_JSON] ?: "",
+        tvLastFocusKey = p[Keys.TV_LAST_FOCUS_KEY] ?: "",
+        googleDriveClientId = p[Keys.GOOGLE_DRIVE_CLIENT_ID] ?: "",
+        bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: false,
+        firebaseCodeSourceUrl = p[Keys.FIREBASE_CODE_SOURCE_URL]
+            ?.takeIf { it.isNotBlank() }
+            ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE
+    )
+
+    val settingsFlow: Flow<UserSettings> = context.appPrefsDataStore.data.map { readFrom(it) }
+
+    suspend fun update(transform: (UserSettings) -> UserSettings) {
+        context.appPrefsDataStore.edit { p ->
+            val next = transform(readFrom(p))
+            p[Keys.ACTIVE_PROFILE_ID] = next.activeProfileId
+            p[Keys.ACTIVE_PLAYLIST_ID] = next.activePlaylistId
+            p[Keys.TV_MODE_OVERRIDE] = next.tvModeOverride.key
+            p[Keys.TV_LAYOUT_MODE] = next.tvLayoutMode.key
+            p[Keys.BUFFER_PROFILE] = next.bufferProfile.key
+            p[Keys.PREFERRED_ENGINE] = next.preferredEngine.key
+            p[Keys.TIMESHIFT_MODE] = next.timeshiftMode.key
+            p[Keys.ASPECT_RATIO_MODE] = next.aspectRatioMode.key
+            p[Keys.OPEN_LAST_CHANNEL] = next.openLastChannelOnStart
+            p[Keys.LAST_CHANNEL_PLAYLIST] = next.lastChannelPlaylistId
+            p[Keys.LAST_CHANNEL_KIND] = next.lastChannelKind
+            p[Keys.LAST_CHANNEL_ITEM] = next.lastChannelItemId
+            p[Keys.PARENTAL_ENABLED] = next.parentalEnabled
+            p[Keys.PARENTAL_PIN_HASH] = next.parentalPinHash
+            p[Keys.PARENTAL_KEYWORDS] = next.parentalBlockedKeywords
+            p[Keys.SLEEP_TIMER_MIN] = next.sleepTimerMinutes
+            p[Keys.DEFAULT_UA] = next.defaultUserAgent
+            p[Keys.THEME_ID] = next.themeId
+            p[Keys.TV_PREVIEW_ENABLED] = next.tvPreviewEnabled
+            p[Keys.ONBOARDING_COMPLETED] = next.onboardingCompleted
+            p[Keys.COLORED_REMOTE_JSON] = next.coloredRemoteJson
+            p[Keys.TV_LAST_FOCUS_KEY] = next.tvLastFocusKey
+            p[Keys.GOOGLE_DRIVE_CLIENT_ID] = next.googleDriveClientId
+            p[Keys.BULK_ACCOUNT_ADD_ENABLED] = next.bulkAccountAddEnabled
+            p[Keys.FIREBASE_CODE_SOURCE_URL] = next.firebaseCodeSourceUrl
+        }
+    }
+}

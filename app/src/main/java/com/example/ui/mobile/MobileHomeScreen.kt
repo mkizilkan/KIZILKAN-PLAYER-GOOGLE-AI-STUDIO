@@ -1,0 +1,704 @@
+package com.example.ui.mobile
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.db.CustomGroupEntity
+import com.example.data.db.LibraryStateEntity
+import com.example.data.db.MediaItemEntity
+import com.example.data.db.PlaylistEntity
+import com.example.data.iptv.NowNextEpg
+import com.example.data.iptv.RefreshDiffReport
+import com.example.ui.player.CastRouteButtonView
+import com.example.ui.theme.LocalKizilkanPalette
+import com.example.ui.viewmodel.AppSection
+import com.example.ui.viewmodel.CatalogUiState
+import com.example.ui.viewmodel.MainViewModel
+
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+fun MobileHomeScreen(
+    state: CatalogUiState,
+    playlists: List<PlaylistEntity>,
+    favorites: List<LibraryStateEntity>,
+    recent: List<LibraryStateEntity>,
+    customGroups: List<CustomGroupEntity> = emptyList(),
+    onSelectSection: (AppSection) -> Unit,
+    onSelectPlaylist: (String) -> Unit,
+    onSelectCategory: (String) -> Unit,
+    onPlayItem: (MediaItemEntity) -> Unit,
+    onLongClickItem: (MediaItemEntity) -> Unit = {},
+    onPlayLibraryItem: (LibraryStateEntity) -> Unit,
+    onToggleFavorite: (MediaItemEntity) -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenAddPlaylist: () -> Unit,
+    onRefreshPlaylist: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenEpgScreen: () -> Unit,
+    onOpenLocalMedia: () -> Unit,
+    onOpenPlaylistSelect: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
+    onOpenStats: () -> Unit = {},
+    onOpenProfiles: () -> Unit = {},
+    onOpenMultiView: () -> Unit = {},
+    onOpenCatchupArchive: () -> Unit = {},
+    onOpenTransferHub: () -> Unit = {},
+    refreshDiff: RefreshDiffReport? = null,
+    onDismissDiff: () -> Unit = {}
+) {
+    val palette = LocalKizilkanPalette.current
+    val activePlaylist = playlists.firstOrNull { it.id == state.activePlaylistId }
+    var playlistMenuExpanded by remember { mutableStateOf(false) }
+
+    val favoriteKeySet = remember(favorites) {
+        favorites.map { "${it.playlistId}|${it.kind}|${it.itemId}" }.toSet()
+    }
+
+    val navItems = listOf(
+        Triple(AppSection.LIVE, "Canlı", Icons.Default.LiveTv),
+        Triple(AppSection.VOD, "Filmler", Icons.Default.Movie),
+        Triple(AppSection.SERIES, "Diziler", Icons.Default.Tv),
+        Triple(AppSection.FAVORITES, "Favori", Icons.Default.Favorite),
+        Triple(AppSection.RECENT, "Son", Icons.Default.History)
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 600.dp
+
+        Scaffold(
+            containerColor = palette.background,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = palette.surface,
+                        titleContentColor = palette.textPrimary
+                    ),
+                    title = {
+                        Box {
+                            Column(
+                                modifier = Modifier
+                                    .clickable(enabled = playlists.isNotEmpty()) { playlistMenuExpanded = true }
+                                    .testTag("playlist_selector_button")
+                            ) {
+                                Text(
+                                    text = activePlaylist?.name ?: "KIZILKAN Player",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (activePlaylist != null) {
+                                    Text(
+                                        text = "${activePlaylist.liveCount} Canlı • ${activePlaylist.vodCount} Film • ${activePlaylist.seriesCount} Dizi",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = playlistMenuExpanded,
+                                onDismissRequest = { playlistMenuExpanded = false }
+                            ) {
+                                playlists.forEach { pl ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "${pl.name} (${pl.source.uppercase()})",
+                                                fontWeight = if (pl.id == state.activePlaylistId) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            playlistMenuExpanded = false
+                                            onSelectPlaylist(pl.id)
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("4'lü Çoklu Ekran (Multi-View)", color = palette.primary) },
+                                    onClick = { playlistMenuExpanded = false; onOpenMultiView() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("TV Arşivi (Geriye Dönük İzle)") },
+                                    onClick = { playlistMenuExpanded = false; onOpenCatchupArchive() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Telefon ↔ TV Liste Aktarımı (Wi-Fi / QR)", color = palette.primary) },
+                                    onClick = { playlistMenuExpanded = false; onOpenTransferHub() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Tüm Listeleri Yönet…", color = palette.primary) },
+                                    onClick = { playlistMenuExpanded = false; onOpenPlaylistSelect() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Çevrimdışı İndirmeler") },
+                                    onClick = { playlistMenuExpanded = false; onOpenDownloads() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("İzleme İstatistikleri") },
+                                    onClick = { playlistMenuExpanded = false; onOpenStats() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Profil Değiştir") },
+                                    onClick = { playlistMenuExpanded = false; onOpenProfiles() }
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        CastRouteButtonView(modifier = Modifier.size(44.dp))
+                        IconButton(onClick = onOpenSearch, modifier = Modifier.testTag("mobile_search_button")) {
+                            Icon(Icons.Default.Search, contentDescription = "Ara", tint = palette.textPrimary)
+                        }
+                        IconButton(onClick = onOpenEpgScreen, modifier = Modifier.testTag("mobile_epg_button")) {
+                            Icon(Icons.Default.CalendarMonth, contentDescription = "TV Rehberi", tint = palette.textPrimary)
+                        }
+                        IconButton(onClick = onOpenLocalMedia, modifier = Modifier.testTag("mobile_local_button")) {
+                            Icon(Icons.Default.Folder, contentDescription = "Yerel Medya", tint = palette.textPrimary)
+                        }
+                        if (activePlaylist != null) {
+                            IconButton(onClick = onRefreshPlaylist, modifier = Modifier.testTag("mobile_refresh_button")) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Yenile", tint = palette.textPrimary)
+                            }
+                        }
+                        IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("mobile_settings_button")) {
+                            Icon(Icons.Default.Settings, contentDescription = "Ayarlar", tint = palette.textPrimary)
+                        }
+                    }
+                )
+            },
+            bottomBar = {
+                if (!isWide) {
+                    NavigationBar(containerColor = palette.surface) {
+                        navItems.forEach { (section, label, icon) ->
+                            NavigationBarItem(
+                                selected = state.selectedSection == section,
+                                onClick = { onSelectSection(section) },
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.testTag("nav_${section.key}")
+                            )
+                        }
+                    }
+                }
+            },
+            floatingActionButton = {
+                FloatingActionButton(
+                    onClick = onOpenAddPlaylist,
+                    containerColor = palette.primary,
+                    contentColor = Color.White,
+                    modifier = Modifier.testTag("fab_add_playlist")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Liste Ekle")
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isWide) {
+                    NavigationRail(containerColor = palette.surface) {
+                        navItems.forEach { (section, label, icon) ->
+                            NavigationRailItem(
+                                selected = state.selectedSection == section,
+                                onClick = { onSelectSection(section) },
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    if (playlists.isEmpty() && state.selectedSection !in listOf(AppSection.FAVORITES, AppSection.RECENT)) {
+                        EmptyPlaylistHero(onOpenAddPlaylist = onOpenAddPlaylist, onOpenLocalMedia = onOpenLocalMedia)
+                    } else {
+                        when (state.selectedSection) {
+                            AppSection.LIVE -> {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    refreshDiff?.let { diff ->
+                                        Surface(
+                                            color = palette.primarySoft,
+                                            modifier = Modifier.fillMaxWidth().clickable { onDismissDiff() }
+                                        ) {
+                                            Text(
+                                                "${diff.playlistName}: ${diff.summaryText()} (Kapatmak için dokun)",
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                    CategoryChipRow(
+                                        customGroups = customGroups,
+                                        categories = state.categories.map { it.categoryName to it.count },
+                                        selected = state.selectedCategory,
+                                        onSelect = onSelectCategory
+                                    )
+                                    if (state.isLoadingItems) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(color = palette.primary)
+                                        }
+                                    } else {
+                                        LazyColumn(
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            items(state.items, key = { it.rowId }) { channel ->
+                                                val key = "${channel.playlistId}|${channel.kind}|${channel.itemId}"
+                                                val epg = state.nowNextMap[channel.epgChannelId.ifBlank { channel.itemId }]
+                                                MobileLiveChannelCard(
+                                                    channel = channel,
+                                                    epg = epg,
+                                                    isFavorite = favoriteKeySet.contains(key),
+                                                    onClick = { onPlayItem(channel) },
+                                                    onLongClick = { onLongClickItem(channel) },
+                                                    onToggleFavorite = { onToggleFavorite(channel) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            AppSection.VOD, AppSection.SERIES -> {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    CategoryChipRow(
+                                        customGroups = customGroups,
+                                        categories = state.categories.map { it.categoryName to it.count },
+                                        selected = state.selectedCategory,
+                                        onSelect = onSelectCategory
+                                    )
+                                    if (state.isLoadingItems) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(color = palette.primary)
+                                        }
+                                    } else {
+                                        LazyVerticalGrid(
+                                            columns = GridCells.Adaptive(minSize = 126.dp),
+                                            contentPadding = PaddingValues(12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            items(state.items, key = { it.rowId }) { item ->
+                                                MobilePosterCard(
+                                                    item = item,
+                                                    onClick = { onPlayItem(item) },
+                                                    onLongClick = { onLongClickItem(item) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            AppSection.FAVORITES -> {
+                                MobileLibraryList("Favoriler", favorites, onPlayLibraryItem)
+                            }
+
+                            AppSection.RECENT -> {
+                                MobileLibraryList("Son İzlenenler", recent, onPlayLibraryItem)
+                            }
+
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyPlaylistHero(
+    onOpenAddPlaylist: () -> Unit,
+    onOpenLocalMedia: () -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(76.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(palette.primarySoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.LiveTv, contentDescription = null, tint = palette.primary, modifier = Modifier.size(40.dp))
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("KIZILKAN Player Hazır", style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "M3U (URL veya dosya), Xtream Codes API veya MAG/Stalker portal listenizi ekleyin; yüksek hızlı Media3 & LibMPV motorlarıyla hemen izlemeye başlayın.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.textSecondary
+        )
+        Spacer(Modifier.height(22.dp))
+        Button(
+            onClick = onOpenAddPlaylist,
+            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+            modifier = Modifier.testTag("empty_add_playlist_btn")
+        ) {
+            Icon(Icons.Default.Add, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Playlist Ekle")
+        }
+        Spacer(Modifier.height(10.dp))
+        Surface(
+            color = palette.surfaceElevated,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.clickable(onClick = onOpenLocalMedia)
+        ) {
+            Text(
+                "Veya Cihazdaki Yerel Medyayı Aç",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.textPrimary
+            )
+        }
+    }
+}
+
+@Composable
+private fun CategoryChipRow(
+    customGroups: List<CustomGroupEntity>,
+    categories: List<Pair<String, Int>>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            FilterChip(
+                selected = selected.isEmpty(),
+                onClick = { onSelect("") },
+                label = { Text("Tümü") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = palette.primary,
+                    selectedLabelColor = Color.White
+                )
+            )
+        }
+        items(customGroups, key = { "grp_${it.id}" }) { grp ->
+            val key = "${MainViewModel.CUSTOM_GROUP_PREFIX}${grp.id}"
+            FilterChip(
+                selected = selected == key,
+                onClick = { onSelect(key) },
+                label = { Text("★ ${grp.name}") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = palette.primary,
+                    selectedLabelColor = Color.White
+                )
+            )
+        }
+        items(categories, key = { it.first }) { (name, count) ->
+            FilterChip(
+                selected = selected == name,
+                onClick = { onSelect(name) },
+                label = { Text("$name ($count)") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = palette.primary,
+                    selectedLabelColor = Color.White
+                )
+            )
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun MobileLiveChannelCard(
+    channel: MediaItemEntity,
+    epg: NowNextEpg?,
+    isFavorite: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    Card(
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            AsyncImage(
+                model = channel.logoUrl.ifBlank { null },
+                contentDescription = channel.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.background)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = channel.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (RefreshDiffReport.isNewItem(channel.addedAtMs)) {
+                        Surface(color = palette.primary, shape = RoundedCornerShape(4.dp)) {
+                            Text("YENİ", modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                        }
+                    }
+                }
+                if (epg?.now != null) {
+                    Text(
+                        text = epg.now.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { epg.progressFraction() },
+                        color = palette.primary,
+                        trackColor = palette.border,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                    )
+                } else {
+                    Text(
+                        text = channel.categoryName + if (channel.tvArchive) " • Catch-Up" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+            IconButton(onClick = onToggleFavorite) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    contentDescription = "Favori",
+                    tint = if (isFavorite) palette.primary else palette.textSecondary
+                )
+            }
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun MobilePosterCard(
+    item: MediaItemEntity,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    Card(
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f)
+                    .background(palette.background)
+            ) {
+                AsyncImage(
+                    model = item.logoUrl.ifBlank { null },
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (RefreshDiffReport.isNewItem(item.addedAtMs)) {
+                    Surface(
+                        color = palette.primary,
+                        shape = RoundedCornerShape(4.dp),
+                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                    ) {
+                        Text("YENİ", modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                    }
+                }
+                if (item.rating.isNotBlank()) {
+                    Surface(
+                        color = Color(0xCC000000),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(Icons.Default.Star, contentDescription = null, tint = palette.warning, modifier = Modifier.size(11.dp))
+                            Text(item.rating.take(4), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                        }
+                    }
+                }
+            }
+            Text(
+                text = item.name,
+                modifier = Modifier.padding(8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MobileLibraryList(
+    title: String,
+    entries: List<LibraryStateEntity>,
+    onPlay: (LibraryStateEntity) -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    if (entries.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("$title listeniz henüz boş", style = MaterialTheme.typography.bodyLarge, color = palette.textSecondary)
+        }
+    } else {
+        LazyColumn(
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(entries, key = { it.id }) { entry ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = palette.surface),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPlay(entry) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AsyncImage(
+                            model = entry.itemLogo.ifBlank { null },
+                            contentDescription = entry.itemName,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.background)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(entry.itemName.ifBlank { entry.itemId }, style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                            Text(entry.categoryName.ifBlank { entry.kind.uppercase() }, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                        }
+                        if (entry.isWatched) {
+                            Surface(color = palette.success.copy(alpha = 0.2f), shape = RoundedCornerShape(6.dp)) {
+                                Text("İzlendi", modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall, color = palette.success)
+                            }
+                        } else if (entry.positionSec > 5 && entry.durationSec > 0) {
+                            Text("${entry.positionSec / 60} dk", style = MaterialTheme.typography.labelSmall, color = palette.primary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

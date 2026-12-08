@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">KIZILKAN Player</string>
+    <string name="nav_live">Canlı TV</string>
+    <string name="nav_movies">Filmler</string>
+    <string name="nav_series">Diziler</string>
+    <string name="nav_favorites">Favoriler</string>
+    <string name="nav_recent">Son İzlenen</string>
+    <string name="nav_epg">TV Rehberi</string>
+    <string name="nav_local">Yerel Medya</string>
+    <string name="nav_settings">Ayarlar</string>
+    <string name="action_add_playlist">Liste Ekle</string>
+    <string name="action_search">Ara</string>
+    <string name="action_refresh">Yenile</string>
+    <string name="action_retry">Tekrar Dene</string>
+    <string name="action_cancel">İptal</string>
+    <string name="action_save">Kaydet</string>
+    <string name="action_delete">Sil</string>
+    <string name="action_close">Kapat</string>
+    <string name="cast_label">Chromecast</string>
+    <string name="cd_app_logo">KIZILKAN Player logosu</string>
+    <string name="cd_channel_logo">Kanal logosu</string>
+    <string name="cd_poster">Afiş görseli</string>
+    <string name="cd_play">Oynat</string>
+    <string name="cd_pause">Duraklat</string>
+    <string name="cd_back">Geri</string>
+    <string name="cd_favorite">Favorilere ekle veya çıkar</string>
+    <string name="cd_settings">Ayarlar</string>
+    <string name="cd_search">İçerik ara</string>
+</resources>
