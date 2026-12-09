@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
 import android.content.Intent
+import androidx.core.graphics.toColorInt
 import androidx.core.net.toUri
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
@@ -205,6 +206,9 @@ fun FirebasePanelDirectoryBox(
             ) {
                 Text(
                     text = buildString {
+                        if (directoryStats != null && directoryStats.activeSourceCount > 0) {
+                            append("${directoryStats.activeSourceCount} kaynak • ")
+                        }
                         append("${trFmt.format(directory.size)} benzersiz panel • ${trFmt.format(totalDns)} DNS")
                         if (directoryStats != null) {
                             if (directoryStats.mergedOverlapCount > 0) {
@@ -336,18 +340,31 @@ fun FirebasePanelDirectoryBox(
         )
 
         if (matched.isNotEmpty()) {
+            val allMatchedSelected = matched.all { it.directoryKey in selectedKeySet }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
-                    onClick = { onSelectPanels(matched, null) },
-                    modifier = Modifier.testTag("firebase_select_all_panels_btn")
-                ) {
-                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Tümünü Seç (${matched.size} panel • ${trFmt.format(matchedTotalDns)} DNS)")
+                if (allMatchedSelected) {
+                    Button(
+                        onClick = { onSelectPanels(matched, null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                        modifier = Modifier.testTag("firebase_select_all_panels_btn")
+                    ) {
+                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Hepsi Seçili / Tümünü Seç (${matched.size} panel • ${trFmt.format(matchedTotalDns)} DNS)")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onSelectPanels(matched, null) },
+                        modifier = Modifier.testTag("firebase_select_all_panels_btn")
+                    ) {
+                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Hepsini / Tümünü Seç (${matched.size} panel • ${trFmt.format(matchedTotalDns)} DNS)")
+                    }
                 }
                 if (selectedPanels.isNotEmpty()) {
                     OutlinedButton(
@@ -696,7 +713,7 @@ private fun PanelInfoDetailDialog(
 private fun parseHexColorOrNull(hex: String): Color? {
     val clean = FirebaseDnsDirectory.sanitizeHexColor(hex)
     if (clean.isBlank()) return null
-    return runCatching { Color(android.graphics.Color.parseColor(clean)) }.getOrNull()
+    return runCatching { Color(clean.toColorInt()) }.getOrNull()
 }
 
 @Composable

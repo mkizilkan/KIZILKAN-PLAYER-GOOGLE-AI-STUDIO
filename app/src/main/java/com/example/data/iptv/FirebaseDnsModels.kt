@@ -1,5 +1,6 @@
 package com.example.data.iptv
 
+import java.net.IDN
 import java.net.URI
 import java.text.Normalizer
 import java.util.Locale
@@ -7,6 +8,7 @@ import java.util.Locale
 enum class DirectorySource(val key: String, val label: String) {
     SPLAYER("splayer", "Splayer"),
     MASTERIPTV("masteriptv", "MasterIPTV"),
+    PARTNER("partner", "Ek Kataloglar"),
     CUSTOM("custom", "Özel Kaynak");
 
     companion object {
@@ -28,10 +30,17 @@ enum class SingleDiscoveryMode(val key: String, val label: String) {
 }
 
 enum class StbAddMode(val key: String, val label: String) {
-    MANUAL("manual", "Manuel Portal"),
+    MANUAL("manual", "Manuel Portal / DNS:Port"),
     CODE("code", "Kodum var"),
     DIRECTORY("directory", "Paneli biliyorum"),
-    AUTO("auto", "Tek MAC Otomatik")
+    AUTO("auto", "Paneli bilmiyorum (Tek MAC Otomatik)")
+}
+
+enum class BulkServerSourceMode(val key: String, val label: String) {
+    CODE("code", "Sunucu Kodum Var"),
+    DIRECTORY("directory", "Paneli Biliyorum"),
+    UNKNOWN("unknown", "Paneli Bilmiyorum"),
+    MANUAL("manual", "Manuel DNS:Port")
 }
 
 enum class ScanSpeedProfile(
@@ -99,7 +108,8 @@ data class DirectoryStatsSummary(
     val customUaCount: Int = 0,
     val expiredPanelCount: Int = 0,
     val closedPanelCount: Int = 0,
-    val codedPanelCount: Int = 0
+    val codedPanelCount: Int = 0,
+    val activeSourceCount: Int = 0
 )
 
 data class DnsReachabilityResult(
@@ -266,13 +276,50 @@ data class ServerCodeBinding(
 object FirebaseDnsDirectory {
     const val DEFAULT_CODE_SOURCE = "https://splayer-747601f.asia-southeast1.firebasedatabase.app"
     const val MASTERIPTV_SOURCE = "https://masteriptv-61b16-default-rtdb.europe-west1.firebasedatabase.app"
+    const val PLAYER_FAEBA_SOURCE = "https://player-faeba-default-rtdb.europe-west1.firebasedatabase.app"
+    const val VAR_PLAYER_SOURCE = "https://var-player-default-rtdb.europe-west1.firebasedatabase.app"
+    const val CINEMA_CENTER_SOURCE = "https://cinema-center-c2106-default-rtdb.europe-west1.firebasedatabase.app"
+    const val SHARK_SOURCE = "https://shark-fd0b8-default-rtdb.europe-west1.firebasedatabase.app"
+    const val BELL_PRO_SOURCE = "https://bell-pro-default-rtdb.europe-west1.firebasedatabase.app"
+    const val HULK_SOURCE = "https://hulk-iptv-default-rtdb.europe-west1.firebasedatabase.app"
+
+    /**
+     * Public sister Firebase RTDB catalogs in the SPlayer/MasterIPTV ecosystem sharing the
+     * `/Master/Servers.json` schema. Merging these alongside Splayer + MasterIPTV brings
+     * the unified directory to ~1,200+ unique panels and 1,100+ server codes.
+     */
+    val EXTRA_CATALOG_SOURCES: List<String> = listOf(
+        PLAYER_FAEBA_SOURCE,
+        VAR_PLAYER_SOURCE,
+        CINEMA_CENTER_SOURCE,
+        SHARK_SOURCE,
+        BELL_PRO_SOURCE,
+        HULK_SOURCE
+    )
+
+    fun isCodeKeyedSource(baseUrl: String): Boolean =
+        trimBase(baseUrl).equals(PLAYER_FAEBA_SOURCE, ignoreCase = true)
+
+    fun isPartnerCatalogSource(baseUrl: String): Boolean {
+        val clean = trimBase(baseUrl)
+        return EXTRA_CATALOG_SOURCES.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    fun hasZeroWebServers(baseUrl: String): Boolean {
+        val clean = trimBase(baseUrl)
+        if (clean.equals(MASTERIPTV_SOURCE, ignoreCase = true)) return false
+        if (isPartnerCatalogSource(clean)) return false
+        return true
+    }
 
     private val trLocale = Locale.forLanguageTag("tr-TR")
     private val sentinelWordRegex = Regex("""\b(?:removed|deleted|sentinel|undefined)\b""", RegexOption.IGNORE_CASE)
     private val sentinelTokenRegex = Regex("^(?:removed|deleted|sentinel|undefined|null)$", RegexOption.IGNORE_CASE)
+    private val invisibleCharsRegex = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]")
     private val badCharsRegex = Regex("""[\\<>"']""")
     private val labelRegex = Regex("^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$")
     private val explicitPortRegex = Regex("""^[a-zA-Z]+://(?:\[[^\]]+]|[^/:?#]+):\d+(?:[/?#]|$)""")
+    private val semicolonPortRegex = Regex(""":?([a-zA-Z0-9.-]+);(\d{1,5})(/|$)""")
 
     fun trimBase(url: String?): String = url?.trim()?.trimEnd('/').orEmpty()
 
@@ -407,7 +454,10 @@ object FirebaseDnsDirectory {
         for ((kObj, vObj) in serversObj) {
             val key = (kObj as? String)?.trim().orEmpty()
             val recMap = vObj as? Map<*, *> ?: continue
-            if (key.isNotBlank() && panelNameKey(key) == targetNorm) {
+            val recName = readCleanMetaString(recMap, "Name", "name")
+            if ((key.isNotBlank() && panelNameKey(key) == targetNorm) ||
+                (recName.isNotBlank() && panelNameKey(recName) == targetNorm)
+            ) {
                 val res = extractFromRecord(recMap)
                 if (res.first.isNotEmpty()) return res
             }
@@ -437,15 +487,19 @@ object FirebaseDnsDirectory {
 
     /**
      * Canonicalizes and validates a Firebase RTDB panel host entry:
-     * - Strips accidental whitespace inside URLs (rescues whitespace-padded DNS entries)
+     * - Strips invisible BiDi/BOM marks (e.g. \u200F) and accidental whitespace
+     * - Fixes common RTDB typos (`https:/host`, `http//host`, `host;80`)
+     * - Converts Unicode IDN domains (e.g. `.みんな`) to ASCII Punycode via IDN.toASCII
      * - Strips query strings (?...) & /get.php / /player_api.php suffixes from full links
-     * - Rejects sentinel words (removed/deleted/sentinel/undefined) on word boundaries and
-     *   "null" only as a standalone value or whole domain label, so valid domains containing
-     *   "null" as a substring pass.
+     * - Rejects sentinel tokens (removed/deleted/sentinel/undefined/null) as whole values or
+     *   whole domain labels without falsely blocking legitimate domains containing those words.
      */
     fun canonicalPanelHost(raw: String?): String? {
         if (raw == null) return null
-        var value = raw.trim().replace(Regex("\\s+"), "")
+        var value = raw
+            .replace(invisibleCharsRegex, "")
+            .trim()
+            .replace(Regex("\\s+"), "")
         if (value.isEmpty() || badCharsRegex.containsMatchIn(value) ||
             sentinelTokenRegex.matches(value) || sentinelWordRegex.containsMatchIn(value)
         ) {
@@ -462,9 +516,30 @@ object FirebaseDnsDirectory {
 
         if (Regex("^https?//", RegexOption.IGNORE_CASE).containsMatchIn(value)) {
             value = value.replaceFirst(Regex("^(https?)//", RegexOption.IGNORE_CASE), "$1://")
+        } else if (Regex("^https?:/[^/]", RegexOption.IGNORE_CASE).containsMatchIn(value)) {
+            value = value.replaceFirst(Regex("^(https?):/", RegexOption.IGNORE_CASE), "$1://")
         }
         if (!Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(value)) {
             value = "http://$value"
+        }
+        if (value.contains(';')) {
+            value = value.replace(semicolonPortRegex, "$1:$2$3")
+        }
+        // Convert non-ASCII hostnames (IDN) to Punycode before java.net.URI parsing
+        if (value.any { it.code > 127 }) {
+            val schemeEnd = value.indexOf("://")
+            if (schemeEnd > 0) {
+                val schemePart = value.substring(0, schemeEnd + 3)
+                val rest = value.substring(schemeEnd + 3)
+                val pathIdx = rest.indexOf('/')
+                val authority = if (pathIdx >= 0) rest.substring(0, pathIdx) else rest
+                val tail = if (pathIdx >= 0) rest.substring(pathIdx) else ""
+                val colonIdx = authority.lastIndexOf(':')
+                val hostRaw = if (colonIdx > 0 && !authority.startsWith("[")) authority.substring(0, colonIdx) else authority
+                val portRaw = if (colonIdx > 0 && !authority.startsWith("[")) authority.substring(colonIdx) else ""
+                val asciiHost = runCatching { IDN.toASCII(hostRaw) }.getOrNull() ?: return null
+                value = "$schemePart$asciiHost$portRaw$tail"
+            }
         }
         return runCatching {
             val uri = URI(value)
@@ -477,6 +552,7 @@ object FirebaseDnsDirectory {
             if (!isIpv6) {
                 if (!host.contains(".")) return null
                 val labels = host.split(".")
+                if (labels.size < 2) return null
                 if (labels.any { !labelRegex.matches(it) || sentinelTokenRegex.matches(it) }) return null
             }
             val portPart = if (uri.port > 0 && !((scheme == "http" && uri.port == 80) || (scheme == "https" && uri.port == 443))) {
@@ -518,15 +594,18 @@ object FirebaseDnsDirectory {
     ): ParsedSourceResult {
         val cleanBase = trimBase(baseUrl)
         val isMaster = cleanBase.equals(MASTERIPTV_SOURCE, ignoreCase = true)
+        val isCodeKeyed = isCodeKeyedSource(cleanBase)
+        val isPartner = isPartnerCatalogSource(cleanBase)
         val sourceType = when {
             isMaster -> DirectorySource.MASTERIPTV
             cleanBase.equals(DEFAULT_CODE_SOURCE, ignoreCase = true) -> DirectorySource.SPLAYER
+            isPartner -> DirectorySource.PARTNER
             else -> DirectorySource.CUSTOM
         }
 
         val codesByExact = linkedMapOf<String, MutableList<String>>()
         val codesByNorm = linkedMapOf<String, MutableList<String>>()
-        if (!isMaster && codesJson.isNotBlank()) {
+        if (!isMaster && !isPartner && codesJson.isNotBlank()) {
             val codesObj = SimpleJson.parse(codesJson) as? Map<*, *>
             codesObj?.forEach { (k, v) ->
                 val code = (k as? String)?.trim().orEmpty()
@@ -544,8 +623,8 @@ object FirebaseDnsDirectory {
         var rawCount = 0
         var skippedNoHosts = 0
         for ((keyObj, recObj) in serversObj) {
-            val panelName = (keyObj as? String)?.trim().orEmpty()
-            if (panelName.isBlank()) continue
+            val rawKey = (keyObj as? String)?.trim().orEmpty()
+            if (rawKey.isBlank()) continue
             val recMap = recObj as? Map<*, *> ?: continue
             rawCount++
             val hostsRaw = recMap["Hosts"] ?: recMap["hosts"]
@@ -563,7 +642,11 @@ object FirebaseDnsDirectory {
             val infoMap = (recMap["Information"] ?: recMap["information"]) as? Map<*, *>
             val userAgent = extractRecordUserAgent(recMap)
             val isClosed = extractRecordIsClosed(recMap)
-            val displayName = readCleanMetaString(recMap, "Name", "name")
+            val nameField = readCleanMetaString(recMap, "Name", "name")
+            // In code-keyed RTDBs (e.g. player-faeba), the RTDB key is the server code ("001", "7up")
+            // and rec["Name"] is the real human-readable panel name ("Plus 4K", "7UP TV").
+            val panelName = if (isCodeKeyed && nameField.isNotBlank()) nameField else rawKey
+            val displayName = if (isCodeKeyed) "" else nameField
             val logoUrl = sanitizeHttpUrl(readCleanMetaString(recMap, "Icon", "icon", "logo", "Logo", "logoUrl"))
             val announcement = readCleanMetaString(infoMap, "message", "announcement", "notice")
                 .ifBlank { readCleanMetaString(recMap, "announcement", "Announcement", "notice", "message") }
@@ -590,7 +673,8 @@ object FirebaseDnsDirectory {
             val normKey = panelNameKey(panelName)
             val displayNormKey = if (displayName.isNotBlank()) panelNameKey(displayName) else ""
             val realCodes = (
-                codesByExact[panelName].orEmpty() +
+                (if (isCodeKeyed) listOf(rawKey) else emptyList()) +
+                    codesByExact[panelName].orEmpty() +
                     codesByNorm[normKey].orEmpty() +
                     (if (displayNormKey.isNotBlank()) codesByNorm[displayNormKey].orEmpty() else emptyList())
                 ).distinct()
@@ -599,7 +683,7 @@ object FirebaseDnsDirectory {
                 PanelOrigin(
                     source = sourceType,
                     baseUrl = cleanBase,
-                    panelName = panelName,
+                    panelName = rawKey,
                     realCode = rc,
                     hosts = hosts,
                     userAgent = userAgent,
@@ -730,7 +814,8 @@ object FirebaseDnsDirectory {
             customUaCount = merged.count { it.userAgent.isNotBlank() },
             expiredPanelCount = merged.count { it.isExpired },
             closedPanelCount = merged.count { it.isClosed },
-            codedPanelCount = merged.count { it.codes.isNotEmpty() }
+            codedPanelCount = merged.count { it.codes.isNotEmpty() },
+            activeSourceCount = rawResults.count { it.panels.isNotEmpty() }
         )
     }
 

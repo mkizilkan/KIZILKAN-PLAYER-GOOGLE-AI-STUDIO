@@ -132,8 +132,9 @@ fun AddPlaylistScreen(
         manualSelection: Boolean,
         useProxyPool: Boolean,
         verifyFirstFrame: Boolean,
-        preferredProfile: String
-    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+        preferredProfile: String,
+        serverCode: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     onToggleBulkMagPause: () -> Unit = {},
     onStopBulkMag: () -> Unit = {},
     onToggleBulkMagCandidate: (String) -> Unit = {},
@@ -148,8 +149,9 @@ fun AddPlaylistScreen(
         concurrency: Int,
         timeoutSec: Long,
         useProxyPool: Boolean,
-        verifyFirstFrame: Boolean
-    ) -> Unit = { _, _, _, _, _, _ -> },
+        verifyFirstFrame: Boolean,
+        serverCode: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onToggleBulkXtreamPause: () -> Unit = {},
     onStopBulkXtream: () -> Unit = {},
     onRetryFailedBulkXtream: () -> Unit = {},
@@ -422,8 +424,12 @@ fun AddPlaylistScreen(
                                 "bulk_mag" -> {
                                     BulkMagScanForm(
                                         state = bulkMagState,
+                                        firebaseDirectory = firebaseDirectory,
+                                        firebaseDirectoryStats = firebaseDirectoryStats,
+                                        isLoadingFirebaseDirectory = isLoadingFirebaseDirectory,
                                         workingProxyCount = workingProxyCount,
                                         isImporting = isImporting,
+                                        onLoadFirebaseDirectory = onLoadFirebaseDirectory,
                                         onStartScan = onStartBulkMagScan,
                                         onTogglePause = onToggleBulkMagPause,
                                         onStop = onStopBulkMag,
@@ -440,6 +446,8 @@ fun AddPlaylistScreen(
                                     BulkXtreamScanForm(
                                         state = bulkXtreamState,
                                         firebaseDirectory = firebaseDirectory,
+                                        firebaseDirectoryStats = firebaseDirectoryStats,
+                                        isLoadingFirebaseDirectory = isLoadingFirebaseDirectory,
                                         workingProxyCount = workingProxyCount,
                                         isImporting = isImporting,
                                         onLoadFirebaseDirectory = onLoadFirebaseDirectory,

@@ -61,7 +61,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.db.ScanSessionEntity
+import com.example.data.iptv.BulkServerSourceMode
 import com.example.data.iptv.DirectoryPanel
+import com.example.data.iptv.DirectoryScope
+import com.example.data.iptv.DirectoryStatsSummary
 import com.example.data.iptv.MagAccountStatus
 import com.example.data.iptv.MagBudgetProfile
 import com.example.data.iptv.MagCandidateKind
@@ -140,8 +143,12 @@ fun ResumableScanSessionsBanner(
 @Composable
 fun BulkMagScanForm(
     state: MagBulkUiState,
+    firebaseDirectory: List<DirectoryPanel> = emptyList(),
+    firebaseDirectoryStats: DirectoryStatsSummary? = null,
+    isLoadingFirebaseDirectory: Boolean = false,
     workingProxyCount: Int,
     isImporting: Boolean,
+    onLoadFirebaseDirectory: (Boolean) -> Unit = {},
     onStartScan: (
         portals: List<String>,
         macs: List<String>,
@@ -152,7 +159,8 @@ fun BulkMagScanForm(
         manualSelection: Boolean,
         useProxyPool: Boolean,
         verifyFirstFrame: Boolean,
-        preferredProfile: String
+        preferredProfile: String,
+        serverCode: String
     ) -> Unit,
     onTogglePause: () -> Unit,
     onStop: () -> Unit,
@@ -166,6 +174,12 @@ fun BulkMagScanForm(
 ) {
     val palette = LocalKizilkanPalette.current
     val context = LocalContext.current
+
+    var serverMode by remember { mutableStateOf(BulkServerSourceMode.MANUAL) }
+    var serverCode by remember { mutableStateOf("") }
+    var dirScope by remember { mutableStateOf(DirectoryScope.ALL) }
+    var selectedPanels by remember { mutableStateOf<List<DirectoryPanel>>(emptyList()) }
+    var selectedHostsOverride by remember { mutableStateOf<List<String>?>(null) }
 
     var portalsText by remember { mutableStateOf("") }
     var macsText by remember { mutableStateOf("") }
@@ -198,12 +212,14 @@ fun BulkMagScanForm(
                     val mSet = archivePairs.map { it.second }.distinct()
                     portalsText = (portalsText.lines() + pSet).filter { it.isNotBlank() }.distinct().joinToString("\n")
                     macsText = (macsText.lines() + mSet).filter { it.isNotBlank() }.distinct().joinToString("\n")
+                    serverMode = BulkServerSourceMode.MANUAL
                     onShowMessage("MAG arşivinden ${archivePairs.size} portal-MAC çifti yüklendi.")
                 } else {
                     val foundPortals = MacRangeGenerator.extractPortalUrls(text)
                     val foundMacs = MacRangeGenerator.extractMacsFromText(text)
                     if (foundPortals.isNotEmpty()) {
                         portalsText = (portalsText.lines() + foundPortals).filter { it.isNotBlank() }.distinct().joinToString("\n")
+                        serverMode = BulkServerSourceMode.MANUAL
                     }
                     if (foundMacs.isNotEmpty()) {
                         macsText = (macsText.lines() + foundMacs).filter { it.isNotBlank() }.distinct().joinToString("\n")
@@ -223,11 +239,24 @@ fun BulkMagScanForm(
         }
     }
 
-    val parsedPortals = remember(portalsText) { MacRangeGenerator.extractPortalUrls(portalsText) }
+    val resolvedTarget = remember(serverMode, serverCode, portalsText, firebaseDirectory, dirScope, selectedPanels, selectedHostsOverride) {
+        BulkServerTargetResolver.resolveTargets(
+            mode = serverMode,
+            serverCode = serverCode,
+            manualHostsText = portalsText,
+            directory = firebaseDirectory,
+            scope = dirScope,
+            selectedPanels = selectedPanels,
+            selectedHostsOverride = selectedHostsOverride
+        )
+    }
+    val parsedPortals = resolvedTarget.hosts
     val parsedMacs = remember(macsText) { MacRangeGenerator.extractMacsFromText(macsText) }
     val estimatedJobs = remember(parsedPortals, parsedMacs, explicitPairs) {
         MacRangeGenerator.buildMagCartesianJobs(parsedPortals, parsedMacs, explicitPairs).size
     }
+    val canStartByCode = serverMode == BulkServerSourceMode.CODE && serverCode.isNotBlank() && parsedMacs.isNotEmpty()
+    val canStart = (estimatedJobs > 0 || canStartByCode) && !state.isRunning && !isImporting
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.testTag("bulk_mag_form")) {
         Row(
@@ -236,10 +265,11 @@ fun BulkMagScanForm(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "Çoklu MAG (STB) — Akıllı Port & Yol Keşfi",
+                "Çoklu MAG (STB) — Kod, Panel & Manuel DNS",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
+                color = palette.textPrimary,
+                modifier = Modifier.weight(1f)
             )
             OutlinedButton(
                 onClick = { importFileLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
@@ -251,13 +281,28 @@ fun BulkMagScanForm(
             }
         }
 
-        OutlinedTextField(
-            value = portalsText,
-            onValueChange = { portalsText = it },
-            label = { Text("Portal / DNS Listesi (Her satıra bir adres — port/yol isteğe bağlı)") },
-            minLines = 2,
-            maxLines = 5,
-            modifier = Modifier.fillMaxWidth().testTag("bulk_mag_portals_input")
+        BulkServerTargetSelector(
+            tagPrefix = "bulk_mag",
+            mode = serverMode,
+            onModeChange = { serverMode = it },
+            serverCode = serverCode,
+            onServerCodeChange = { serverCode = it },
+            manualHostsText = portalsText,
+            onManualHostsChange = { portalsText = it },
+            manualInputLabel = "Manuel Portal / DNS:Port Listesi (Her satıra bir adres — port/yol isteğe bağlı)",
+            manualInputTestTag = "bulk_mag_portals_input",
+            directory = firebaseDirectory,
+            directoryStats = firebaseDirectoryStats,
+            isLoadingDirectory = isLoadingFirebaseDirectory,
+            scope = dirScope,
+            onScopeChange = { dirScope = it },
+            selectedPanels = selectedPanels,
+            selectedHostsOverride = selectedHostsOverride,
+            onSelectPanels = { panels, hosts ->
+                selectedPanels = panels
+                selectedHostsOverride = hosts
+            },
+            onLoadDirectory = onLoadFirebaseDirectory
         )
 
         OutlinedTextField(
@@ -410,7 +455,11 @@ fun BulkMagScanForm(
 
         // Summary + Start/Pause/Stop controls
         Text(
-            "Hazır Matris: ${parsedPortals.size} host × ${parsedMacs.size} MAC = $estimatedJobs iş (max ${MacRangeGenerator.MAX_BULK_MAG_JOBS})",
+            text = if (canStartByCode && parsedPortals.isEmpty()) {
+                "Sunucu Kodu '${serverCode.trim()}' tarama başlarken Firebase'den çözülecek × ${parsedMacs.size} MAC"
+            } else {
+                "Hazır Matris: ${parsedPortals.size} host × ${parsedMacs.size} MAC = $estimatedJobs iş (max ${MacRangeGenerator.MAX_BULK_MAG_JOBS})"
+            },
             style = MaterialTheme.typography.labelMedium,
             color = palette.primary
         )
@@ -428,10 +477,11 @@ fun BulkMagScanForm(
                         manualSelection,
                         useProxyPool,
                         verifyFirstFrame,
-                        preferredProfile
+                        preferredProfile,
+                        resolvedTarget.serverCode
                     )
                 },
-                enabled = estimatedJobs > 0 && !state.isRunning && !isImporting,
+                enabled = canStart,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
                 modifier = Modifier.weight(1f).testTag("start_bulk_mag_btn")
             ) {
@@ -632,6 +682,8 @@ fun BulkMagScanForm(
 fun BulkXtreamScanForm(
     state: XtreamBulkUiState,
     firebaseDirectory: List<DirectoryPanel>,
+    firebaseDirectoryStats: DirectoryStatsSummary? = null,
+    isLoadingFirebaseDirectory: Boolean = false,
     workingProxyCount: Int,
     isImporting: Boolean,
     onLoadFirebaseDirectory: (Boolean) -> Unit,
@@ -641,7 +693,8 @@ fun BulkXtreamScanForm(
         concurrency: Int,
         timeoutSec: Long,
         useProxyPool: Boolean,
-        verifyFirstFrame: Boolean
+        verifyFirstFrame: Boolean,
+        serverCode: String
     ) -> Unit,
     onTogglePause: () -> Unit,
     onStop: () -> Unit,
@@ -654,9 +707,14 @@ fun BulkXtreamScanForm(
     val palette = LocalKizilkanPalette.current
     val context = LocalContext.current
 
+    var serverMode by remember { mutableStateOf(BulkServerSourceMode.CODE) }
+    var serverCode by remember { mutableStateOf("") }
+    var manualDnsText by remember { mutableStateOf("") }
+    var dirScope by remember { mutableStateOf(DirectoryScope.ALL) }
+    var selectedPanels by remember { mutableStateOf<List<DirectoryPanel>>(emptyList()) }
+    var selectedHostsOverride by remember { mutableStateOf<List<String>?>(null) }
+
     var rawInput by remember { mutableStateOf("") }
-    var panelQuery by remember { mutableStateOf("") }
-    var selectedPanelKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var concurrency by remember { mutableFloatStateOf(12f) }
     var timeoutSec by remember { mutableFloatStateOf(8f) }
     var useProxyPool by remember { mutableStateOf(false) }
@@ -665,6 +723,17 @@ fun BulkXtreamScanForm(
     var pendingExportText by remember { mutableStateOf<String?>(null) }
 
     val parseSummary = remember(rawInput) { XtreamBulkParser.parse(rawInput) }
+    val resolvedTarget = remember(serverMode, serverCode, manualDnsText, firebaseDirectory, dirScope, selectedPanels, selectedHostsOverride) {
+        BulkServerTargetResolver.resolveTargets(
+            mode = serverMode,
+            serverCode = serverCode,
+            manualHostsText = manualDnsText,
+            directory = firebaseDirectory,
+            scope = dirScope,
+            selectedPanels = selectedPanels,
+            selectedHostsOverride = selectedHostsOverride
+        )
+    }
 
     val importFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -686,6 +755,17 @@ fun BulkXtreamScanForm(
         }
     }
 
+    val hasTargetForServerless = when (serverMode) {
+        BulkServerSourceMode.CODE -> serverCode.isNotBlank() || resolvedTarget.hosts.isNotEmpty()
+        BulkServerSourceMode.DIRECTORY -> selectedPanels.isNotEmpty()
+        BulkServerSourceMode.UNKNOWN -> true
+        BulkServerSourceMode.MANUAL -> resolvedTarget.hosts.isNotEmpty()
+    }
+    val canStart = parseSummary.candidates.isNotEmpty() &&
+        (parseSummary.directHostCount > 0 || hasTargetForServerless) &&
+        !state.isRunning &&
+        !isImporting
+
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.testTag("bulk_xtream_form")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -693,10 +773,11 @@ fun BulkXtreamScanForm(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "Çoklu Xtream — Dosya, Combo & Firebase DNS",
+                "Çoklu Xtream — Kod, Panel & Manuel DNS",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
+                color = palette.textPrimary,
+                modifier = Modifier.weight(1f)
             )
             OutlinedButton(
                 onClick = { importFileLauncher.launch(arrayOf("text/*", "application/json", "*/*")) },
@@ -708,84 +789,53 @@ fun BulkXtreamScanForm(
             }
         }
 
+        BulkServerTargetSelector(
+            tagPrefix = "bulk_xtream",
+            mode = serverMode,
+            onModeChange = { serverMode = it },
+            serverCode = serverCode,
+            onServerCodeChange = { serverCode = it },
+            manualHostsText = manualDnsText,
+            onManualHostsChange = { manualDnsText = it },
+            manualInputLabel = "Manuel DNS Adresi:Port (Her satıra bir adres — örn: http://panel.com:8080)",
+            manualInputTestTag = "bulk_xtream_manual_dns_input",
+            directory = firebaseDirectory,
+            directoryStats = firebaseDirectoryStats,
+            isLoadingDirectory = isLoadingFirebaseDirectory,
+            scope = dirScope,
+            onScopeChange = { dirScope = it },
+            selectedPanels = selectedPanels,
+            selectedHostsOverride = selectedHostsOverride,
+            onSelectPanels = { panels, hosts ->
+                selectedPanels = panels
+                selectedHostsOverride = hosts
+            },
+            onLoadDirectory = onLoadFirebaseDirectory
+        )
+
         OutlinedTextField(
             value = rawInput,
             onValueChange = { rawInput = it },
-            label = { Text("JSON, CSV/TSV, host|user|pass, get.php, user:pass veya KIZILKAN Arşivi yapıştırın") },
+            label = { Text("Hesap Listesi (user:pass, host|user|pass, get.php, CSV/JSON veya Arşiv)") },
             minLines = 4,
             maxLines = 8,
             modifier = Modifier.fillMaxWidth().testTag("bulk_xtream_input")
         )
 
         if (parseSummary.candidates.isNotEmpty() || rawInput.isNotBlank()) {
+            val targetInfo = when (serverMode) {
+                BulkServerSourceMode.CODE -> if (resolvedTarget.hosts.isNotEmpty()) "${resolvedTarget.hosts.size} kod DNS" else if (serverCode.isNotBlank()) "Kod: ${serverCode.trim()}" else "Kod bekleniyor"
+                BulkServerSourceMode.DIRECTORY -> "${selectedPanels.size} panel (${resolvedTarget.hosts.size} DNS)"
+                BulkServerSourceMode.UNKNOWN -> if (selectedPanels.isNotEmpty()) "${selectedPanels.size} seçili panel (${resolvedTarget.hosts.size} DNS)" else "Tümü (${resolvedTarget.hosts.size} DNS)"
+                BulkServerSourceMode.MANUAL -> "${resolvedTarget.hosts.size} manuel DNS"
+            }
             Surface(color = palette.primarySoft, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    "${parseSummary.candidates.size} hesap algılandı • ${parseSummary.directHostCount} doğrudan sunucu • ${parseSummary.firebaseLookupCount} Firebase DNS eşleşmeli",
+                    "${parseSummary.candidates.size} hesap algılandı • ${parseSummary.directHostCount} doğrudan sunucu • ${parseSummary.firebaseLookupCount} hedef sunucuda taranacak ($targetInfo)",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textPrimary,
                     modifier = Modifier.padding(10.dp)
                 )
-            }
-        }
-
-        if (parseSummary.firebaseLookupCount > 0) {
-            val matchedDir = remember(firebaseDirectory, panelQuery) {
-                com.example.data.iptv.FirebaseDnsDirectory.filterDirectory(
-                    items = firebaseDirectory,
-                    scope = com.example.data.iptv.DirectoryScope.ALL,
-                    query = panelQuery
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Sunucusuz hesaplar için Firebase Paneli (${firebaseDirectory.size} • seçili ${if (selectedPanelKeys.isEmpty()) "Tümü" else selectedPanelKeys.size})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.textSecondary,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = { onLoadFirebaseDirectory(true) }) { Text("Rehberi Yenile") }
-            }
-            if (firebaseDirectory.isNotEmpty()) {
-                OutlinedTextField(
-                    value = panelQuery,
-                    onValueChange = { panelQuery = it },
-                    label = { Text("Panel adı, kod veya DNS filtrele") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FilterChip(
-                        selected = selectedPanelKeys.isEmpty(),
-                        onClick = { selectedPanelKeys = emptySet() },
-                        label = { Text("Otomatik (Tümü)") }
-                    )
-                    OutlinedButton(
-                        onClick = { selectedPanelKeys = matchedDir.map { it.directoryKey }.toSet() }
-                    ) {
-                        Text("Eşleşen Tümünü Seç (${matchedDir.size})")
-                    }
-                    if (selectedPanelKeys.isNotEmpty()) {
-                        OutlinedButton(onClick = { selectedPanelKeys = emptySet() }) {
-                            Text("Temizle")
-                        }
-                    }
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    matchedDir.take(24).forEach { p ->
-                        val isSel = p.directoryKey in selectedPanelKeys
-                        FilterChip(
-                            selected = isSel,
-                            onClick = {
-                                selectedPanelKeys = if (isSel) selectedPanelKeys - p.directoryKey else selectedPanelKeys + p.directoryKey
-                            },
-                            label = { Text("${p.effectiveTitle()} (${p.hosts.size})") }
-                        )
-                    }
-                }
             }
         }
 
@@ -810,22 +860,17 @@ fun BulkXtreamScanForm(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = {
-                    val hostsOverride = if (selectedPanelKeys.isNotEmpty()) {
-                        firebaseDirectory
-                            .filter { it.directoryKey in selectedPanelKeys }
-                            .flatMap { it.hosts }
-                            .distinct()
-                    } else emptyList()
                     onStartScan(
                         parseSummary.candidates,
-                        hostsOverride,
+                        resolvedTarget.hosts,
                         concurrency.toInt(),
                         timeoutSec.toLong(),
                         useProxyPool,
-                        verifyFirstFrame
+                        verifyFirstFrame,
+                        resolvedTarget.serverCode
                     )
                 },
-                enabled = parseSummary.candidates.isNotEmpty() && !state.isRunning && !isImporting,
+                enabled = canStart,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
                 modifier = Modifier.weight(1f).testTag("start_bulk_xtream_btn")
             ) {

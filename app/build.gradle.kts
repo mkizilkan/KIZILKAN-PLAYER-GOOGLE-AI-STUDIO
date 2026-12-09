@@ -1,11 +1,9 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
-
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
+  // alias(libs.plugins.google.services) // Unused: Firebase RTDB catalogs are queried via HTTPS REST
 }
 
 android {
@@ -18,7 +16,7 @@ android {
     targetSdk = 36
     val appMajor = 1
     val appMinor = 5
-    val appPatch = 0
+    val appPatch = 1
     val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
     versionCode = appMajor * 10000 + appMinor * 100 + appPatch
     versionName = if (ciRun != null) "$appMajor.$appMinor.$appPatch.$ciRun" else "$appMajor.$appMinor.$appPatch"
@@ -67,6 +65,12 @@ android {
     compose = true
     buildConfig = true
   }
+  packaging {
+    jniLibs {
+      // Prebuilt FFmpeg/libmpv/AndroidX native libs ship without NDK strip symbols in container
+      keepDebugSymbols += "**/*.so"
+    }
+  }
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
@@ -98,8 +102,6 @@ secrets {
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
-
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 ksp {
   arg("room.schemaLocation", "$projectDir/schemas")

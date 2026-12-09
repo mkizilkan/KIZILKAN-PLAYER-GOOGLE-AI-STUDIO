@@ -3046,12 +3046,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     SingleDiscoveryMode.AUTO -> {
-                        val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
-                            _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
-                            list
+                        if (selectedPanels.isNotEmpty()) {
+                            if (selectedPanels.size == 1 && !selectedHostsOverride.isNullOrEmpty()) {
+                                listOf(selectedPanels.first().copy(hosts = selectedHostsOverride))
+                            } else {
+                                selectedPanels
+                            }
+                        } else {
+                            val dir = _catalogState.value.firebaseDirectory.ifEmpty {
+                                val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                                _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                                list
+                            }
+                            FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                         }
-                        FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                     }
                 }
 
@@ -3164,12 +3172,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     StbAddMode.AUTO -> {
-                        val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
-                            _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
-                            list
+                        if (selectedPanels.isNotEmpty()) {
+                            if (selectedPanels.size == 1 && !selectedHostsOverride.isNullOrEmpty()) {
+                                listOf(selectedPanels.first().copy(hosts = selectedHostsOverride))
+                            } else {
+                                selectedPanels
+                            }
+                        } else {
+                            val dir = _catalogState.value.firebaseDirectory.ifEmpty {
+                                val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                                _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                                list
+                            }
+                            FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                         }
-                        FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                     }
                     StbAddMode.MANUAL -> emptyList()
                 }
@@ -3376,6 +3392,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Phase 6: Bulk MAG (3-Phase) & Bulk Xtream Scan Orchestration + Checkpoints ---
 
+    private suspend fun resolveServerCodesToHosts(rawCodes: String): List<String> {
+        val codes = rawCodes
+            .split(',', ';', '\n', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (codes.isEmpty()) return emptyList()
+
+        val srcUrl = settings.value.firebaseCodeSourceUrl
+        val dir = _catalogState.value.firebaseDirectory.ifEmpty {
+            runCatching {
+                val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                list
+            }.getOrDefault(emptyList())
+        }
+
+        val resolved = linkedSetOf<String>()
+        for (code in codes) {
+            val wantedKey = FirebaseDnsDirectory.panelNameKey(code)
+            val fromDir = dir.filter { p ->
+                p.codes.any { FirebaseDnsDirectory.panelNameKey(it) == wantedKey } ||
+                    FirebaseDnsDirectory.panelNameKey(p.code) == wantedKey ||
+                    FirebaseDnsDirectory.panelNameKey(p.panelName) == wantedKey
+            }
+            if (fromDir.isNotEmpty()) {
+                fromDir.forEach { p -> resolved.addAll(p.hosts) }
+            } else {
+                runCatching {
+                    val pName = FirebaseDnsClient.resolvePanelName(srcUrl, code)
+                    val (hosts, _) = FirebaseDnsClient.resolvePanelRecordMeta(srcUrl, pName)
+                    resolved.addAll(hosts)
+                }
+            }
+        }
+        return resolved.toList()
+    }
+
     fun startBulkMagScan(
         portals: List<String>,
         macs: List<String>,
@@ -3386,12 +3440,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         manualSelection: Boolean = false,
         useProxyPool: Boolean = false,
         verifyFirstFrame: Boolean = false,
-        preferredProfile: String = "MAG254"
+        preferredProfile: String = "MAG254",
+        serverCode: String = ""
     ) {
         bulkMagJob?.cancel()
         bulkMagJob = viewModelScope.launch {
+            val codeHosts = if (serverCode.isNotBlank()) resolveServerCodesToHosts(serverCode) else emptyList()
+            val mergedPortals = (portals + codeHosts).distinct()
+            if (serverCode.isNotBlank() && mergedPortals.isEmpty()) {
+                showToast("Sunucu kodu '$serverCode' için DNS/portal bulunamadı.")
+                return@launch
+            }
             bulkScanEngine.startBulkMagScan(
-                portalsInput = portals,
+                portalsInput = mergedPortals,
                 macsInput = macs,
                 explicitPairs = explicitPairs,
                 scope = scope,
@@ -3461,20 +3522,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         concurrency: Int = 12,
         timeoutSec: Long = 8L,
         useProxyPool: Boolean = false,
-        verifyFirstFrame: Boolean = false
+        verifyFirstFrame: Boolean = false,
+        serverCode: String = ""
     ) {
         bulkXtreamJob?.cancel()
         bulkXtreamJob = viewModelScope.launch {
-            if (candidates.any { it.needsFirebaseLookup } && _catalogState.value.firebaseDirectory.isEmpty()) {
+            val codeHosts = if (serverCode.isNotBlank()) resolveServerCodesToHosts(serverCode) else emptyList()
+            val effectiveHosts = (selectedDirectoryHosts + codeHosts).distinct()
+            if (serverCode.isNotBlank() && effectiveHosts.isEmpty() && candidates.all { it.needsFirebaseLookup }) {
+                showToast("Sunucu kodu '$serverCode' için DNS bulunamadı.")
+                return@launch
+            }
+            if (candidates.any { it.needsFirebaseLookup } && effectiveHosts.isEmpty() && _catalogState.value.firebaseDirectory.isEmpty()) {
                 runCatching {
-                    val panels = FirebaseDnsClient.fetchPanelDirectory(getApplication(), settings.value.firebaseCodeSourceUrl, forceRefresh = false)
-                    _catalogState.update { it.copy(firebaseDirectory = panels) }
+                    val (panels, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(
+                        getApplication(),
+                        settings.value.firebaseCodeSourceUrl,
+                        forceRefresh = false
+                    )
+                    _catalogState.update { it.copy(firebaseDirectory = panels, firebaseDirectoryStats = stats) }
                 }
             }
             bulkScanEngine.startBulkXtreamScan(
                 candidates = candidates,
                 firebaseDirectory = _catalogState.value.firebaseDirectory,
-                selectedDirectoryHosts = selectedDirectoryHosts,
+                selectedDirectoryHosts = effectiveHosts,
                 concurrency = concurrency,
                 timeoutSec = timeoutSec,
                 useProxyPool = useProxyPool,

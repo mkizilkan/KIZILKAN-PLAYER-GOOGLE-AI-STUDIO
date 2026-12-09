@@ -132,4 +132,86 @@ class FirebaseDirectoryExtendedTest {
         assertNotNull(PlaylistExpiry.parseMs("2027/04/29"))
         assertNotNull(PlaylistExpiry.parseMs("29.04.2027"))
     }
+
+    @Test
+    fun `code-keyed partner RTDB catalog parses Name as panelName and key as server code and merges with splayer`() {
+        val splayerServers = """
+            {
+              "Bell Tv": {
+                "Hosts": { "0": "http://splayer-bell.example.com:8080" }
+              }
+            }
+        """.trimIndent()
+        val faebaServers = """
+            {
+              "1": {
+                "Name": "Bell Tv",
+                "Hosts": { "0": "bellhulk.site:80", "1": "ali5g30.top:8080" }
+              },
+              "001": {
+                "Name": "Plus 4K",
+                "Hosts": { "0": "http://0106262.xyz:80" }
+              }
+            }
+        """.trimIndent()
+
+        val sp = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(
+            baseUrl = FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+            codesJson = """{"900":"Bell Tv"}""",
+            serversJson = splayerServers
+        )
+        val pf = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(
+            baseUrl = FirebaseDnsDirectory.PLAYER_FAEBA_SOURCE,
+            codesJson = "{}",
+            serversJson = faebaServers
+        )
+        val merged = FirebaseDnsDirectory.mergeDirectory(sp.panels + pf.panels)
+        val stats = FirebaseDnsDirectory.computeDirectoryStats(listOf(sp, pf), merged)
+
+        assertEquals(2, merged.size)
+        assertEquals(2, stats.activeSourceCount)
+        assertEquals(1, stats.mergedOverlapCount)
+
+        val bell = merged.first { it.panelName.equals("Bell Tv", ignoreCase = true) }
+        assertTrue(bell.codes.contains("900"))
+        assertTrue(bell.codes.contains("1"))
+        assertEquals(3, bell.hosts.size)
+
+        val plus4k = merged.first { it.panelName == "Plus 4K" }
+        assertEquals("001", plus4k.code)
+        assertEquals(listOf("http://0106262.xyz"), plus4k.hosts)
+    }
+
+    @Test
+    fun `canonicalPanelHost rescues BiDi marks, IDN punycode, single-slash, and semicolon port while rejecting sentinels`() {
+        // Invisible RTL mark \u200f stripped
+        assertEquals(
+            "http://j11.hv66532u.top",
+            FirebaseDnsDirectory.canonicalPanelHost("\u200fhttp://j11.hv66532u.top:80")
+        )
+        // Single-slash scheme typo fixed
+        assertEquals(
+            "https://toolbag.kings.miami",
+            FirebaseDnsDirectory.canonicalPanelHost("https:/toolbag.kings.miami:443")
+        )
+        // Semicolon port typo fixed
+        assertEquals(
+            "http://aro4us.com",
+            FirebaseDnsDirectory.canonicalPanelHost("aro4us.com;80")
+        )
+        // Punycode and Unicode IDN rescued
+        assertEquals(
+            "http://000000000000.xn--lg3bu3ogrh.xn--t60b56a:81",
+            FirebaseDnsDirectory.canonicalPanelHost("000000000000.xn--lg3bu3ogrh.xn--t60b56a:81")
+        )
+        assertEquals(
+            "http://g4h45b2n.pulsex.xn--q9jyb4c",
+            FirebaseDnsDirectory.canonicalPanelHost("g4h45b2n.pulsex.みんな")
+        )
+        // Sentinels rejected
+        assertEquals(null, FirebaseDnsDirectory.canonicalPanelHost("sentinel"))
+        assertEquals(null, FirebaseDnsDirectory.canonicalPanelHost("removed-sentinel.com"))
+        assertEquals(null, FirebaseDnsDirectory.canonicalPanelHost("deleted"))
+        assertEquals(null, FirebaseDnsDirectory.canonicalPanelHost("delete this after adding first dns"))
+    }
 }

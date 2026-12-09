@@ -96,7 +96,7 @@ fun FirebaseXtreamSingleForm(
     var speed by remember { mutableStateOf(ScanSpeedProfile.BALANCED) }
 
     LaunchedEffect(subMode) {
-        if ((subMode == SingleDiscoveryMode.DIRECTORY || subMode == SingleDiscoveryMode.AUTO) && directory.isEmpty()) {
+        if (directory.isEmpty()) {
             onLoadDirectory(false)
         }
     }
@@ -130,6 +130,25 @@ fun FirebaseXtreamSingleForm(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("input_fb_panel_code")
                 )
+                val codeTrim = panelCode.trim()
+                if (codeTrim.isNotEmpty() && directory.isNotEmpty()) {
+                    val key = com.example.data.iptv.FirebaseDnsDirectory.panelNameKey(codeTrim)
+                    val matchedByCode = remember(directory, key) {
+                        directory.filter { p ->
+                            p.codes.any { com.example.data.iptv.FirebaseDnsDirectory.panelNameKey(it) == key } ||
+                                com.example.data.iptv.FirebaseDnsDirectory.panelNameKey(p.code) == key
+                        }
+                    }
+                    if (matchedByCode.isNotEmpty()) {
+                        val dnsCount = matchedByCode.flatMap { it.hosts }.distinctBy { it.lowercase() }.size
+                        Text(
+                            "Eşleşen panel: ${matchedByCode.joinToString(", ") { it.effectiveTitle() }} ($dnsCount DNS)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.success,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
             SingleDiscoveryMode.DIRECTORY -> {
                 FirebasePanelDirectoryBox(
@@ -148,23 +167,24 @@ fun FirebaseXtreamSingleForm(
                 )
             }
             SingleDiscoveryMode.AUTO -> {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DirectoryScope.entries.forEach { sc ->
-                        FilterChip(
-                            selected = scope == sc,
-                            onClick = { scope = sc },
-                            label = { Text(sc.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = palette.primary,
-                                selectedLabelColor = Color.White
-                            )
-                        )
-                    }
-                }
                 Text(
-                    "Otomatik arama tüm rehberi tarar (${directory.size} panel). Birden fazla panelde eşleşme çıkarsa seçim size sunulur.",
+                    "Sunucunuzu bilmiyorsanız aşağıdaki tüm panellerden istediğiniz kadarını seçebilir veya 'Hepsini / Tümünü Seç' ile tüm panel/DNS adreslerini işaretleyip kullanıcı adı ve şifrenizi koşturabilirsiniz.",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textSecondary
+                )
+                FirebasePanelDirectoryBox(
+                    directory = directory,
+                    directoryStats = directoryStats,
+                    isLoadingDirectory = isLoadingDirectory,
+                    scope = scope,
+                    selectedPanels = selectedPanels,
+                    selectedHostsOverride = selectedHostsOverride,
+                    onScopeChange = { scope = it },
+                    onRefreshDirectory = onLoadDirectory,
+                    onSelectPanels = { panels, hosts ->
+                        selectedPanels = panels
+                        selectedHostsOverride = hosts
+                    }
                 )
             }
         }
@@ -224,7 +244,11 @@ fun FirebaseXtreamSingleForm(
                     } else {
                         "Seçili Panelde Tekli Xtream Doğrula"
                     }
-                    SingleDiscoveryMode.AUTO -> "Rehberde Tekli Xtream Hesabımı Bul"
+                    SingleDiscoveryMode.AUTO -> if (selectedPanels.isNotEmpty()) {
+                        "Seçili ${selectedPanels.size} Panelde Hesabımı Koştur"
+                    } else {
+                        "Tüm Rehberde (${directory.size} Panel) Hesabımı Koştur"
+                    }
                 }
             )
         }
@@ -298,7 +322,7 @@ fun FirebaseStbSingleForm(
     var speed by remember { mutableStateOf(ScanSpeedProfile.SAFE) }
 
     LaunchedEffect(stbMode) {
-        if ((stbMode == StbAddMode.DIRECTORY || stbMode == StbAddMode.AUTO) && directory.isEmpty()) {
+        if (stbMode != StbAddMode.MANUAL && directory.isEmpty()) {
             onLoadDirectory(false)
         }
     }
@@ -366,23 +390,24 @@ fun FirebaseStbSingleForm(
                 )
             }
             StbAddMode.AUTO -> {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DirectoryScope.entries.forEach { sc ->
-                        FilterChip(
-                            selected = scope == sc,
-                            onClick = { scope = sc },
-                            label = { Text(sc.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = palette.primary,
-                                selectedLabelColor = Color.White
-                            )
-                        )
-                    }
-                }
                 Text(
-                    "Tek MAC adresiniz seçili Firebase rehberindeki (${directory.size} panel) portallarda kontrollü olarak aranır. Koruma görülen paneller otomatik atlanır.",
+                    "Paneli bilmiyorsanız aşağıdaki tüm panellerden istediklerinizi seçebilir veya 'Hepsini / Tümünü Seç' ile tüm panel/DNS adreslerinde tek MAC adresinizi tarayabilirsiniz.",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textSecondary
+                )
+                FirebasePanelDirectoryBox(
+                    directory = directory,
+                    directoryStats = directoryStats,
+                    isLoadingDirectory = isLoadingDirectory,
+                    scope = scope,
+                    selectedPanels = selectedPanels,
+                    selectedHostsOverride = selectedHostsOverride,
+                    onScopeChange = { scope = it },
+                    onRefreshDirectory = onLoadDirectory,
+                    onSelectPanels = { panels, hosts ->
+                        selectedPanels = panels
+                        selectedHostsOverride = hosts
+                    }
                 )
             }
         }
@@ -490,7 +515,11 @@ fun FirebaseStbSingleForm(
                         } else {
                             "Seçili Panelde Tekli STB Doğrula"
                         }
-                        StbAddMode.AUTO -> "Tek MAC ile Firebase Panellerini Ara"
+                        StbAddMode.AUTO -> if (selectedPanels.isNotEmpty()) {
+                            "Seçili ${selectedPanels.size} Panelde Tek MAC Tara"
+                        } else {
+                            "Tüm Rehberde (${directory.size} Panel) Tek MAC Tara"
+                        }
                         StbAddMode.MANUAL -> ""
                     }
                 )

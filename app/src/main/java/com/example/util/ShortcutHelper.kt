@@ -23,9 +23,9 @@ object ShortcutHelper {
     const val ACTION_SHORTCUT_FAVORITES = "com.example.action.SHORTCUT_FAVORITES"
     const val ACTION_SHORTCUT_EPG = "com.example.action.SHORTCUT_EPG"
 
-    private const val ID_SEARCH = "kizilkan_sc_search"
-    private const val ID_FAVORITES = "kizilkan_sc_favorites"
-    private const val ID_EPG = "kizilkan_sc_epg"
+    const val ID_SEARCH = "kizilkan_sc_search"
+    const val ID_FAVORITES = "kizilkan_sc_favorites"
+    const val ID_EPG = "kizilkan_sc_epg"
 
     fun syncDynamicLauncherShortcuts(context: Context, enabled: Boolean) {
         runCatching {
@@ -102,5 +102,12 @@ object ShortcutHelper {
             .build()
 
         return ShortcutManagerCompat.requestPinShortcut(context, info, null)
+    }
+
+    fun reportShortcutUsed(context: Context, shortcutId: String) {
+        if (shortcutId.isBlank()) return
+        runCatching {
+            ShortcutManagerCompat.reportShortcutUsed(context, shortcutId)
+        }
     }
 }

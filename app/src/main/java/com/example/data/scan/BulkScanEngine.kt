@@ -874,41 +874,83 @@ class BulkScanEngine(
         }.getOrDefault("")
     }
 
-    private fun expandXtreamJobsWithFirebase(
+    internal fun expandXtreamJobsWithFirebase(
         candidates: List<XtreamBulkCandidate>,
         directory: List<DirectoryPanel>,
         selectedDirectoryHosts: List<String>
     ): List<XtreamBulkCandidate> {
-        val out = mutableListOf<XtreamBulkCandidate>()
+        val maxJobs = 25_000
+        val normalizedSelected = selectedDirectoryHosts
+            .map { HttpClients.normalizeBaseUrl(it) }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+
+        val hostToPanelName = HashMap<String, String>(directory.size * 2)
+        for (p in directory) {
+            val title = p.effectiveTitle()
+            for (h in p.hosts) {
+                val norm = HttpClients.normalizeBaseUrl(h).lowercase()
+                if (norm.isNotBlank() && !hostToPanelName.containsKey(norm)) {
+                    hostToPanelName[norm] = title
+                }
+            }
+        }
+
+        val allDirectoryHosts by lazy {
+            directory.flatMap { it.hosts }
+                .map { HttpClients.normalizeBaseUrl(it) }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+        }
+
+        val out = ArrayList<XtreamBulkCandidate>()
+        val seenKeys = HashSet<String>()
         for (c in candidates) {
+            if (out.size >= maxJobs) break
             if (!c.needsFirebaseLookup) {
-                out.add(c)
+                val normHost = HttpClients.normalizeBaseUrl(c.host)
+                val key = "${normHost.lowercase()}|${c.username}|${c.password}"
+                if (seenKeys.add(key)) {
+                    out.add(c.copy(host = normHost))
+                }
                 continue
             }
             val matchedPanel = if (c.panelCodeOrName.isNotBlank()) {
+                val needle = c.panelCodeOrName.trim()
                 directory.firstOrNull { p ->
-                    p.code.equals(c.panelCodeOrName, true) ||
-                        p.panelName.equals(c.panelCodeOrName, true) ||
-                        p.panelName.contains(c.panelCodeOrName, true)
+                    p.code.equals(needle, true) ||
+                        p.codes.any { it.equals(needle, true) } ||
+                        p.panelName.equals(needle, true) ||
+                        p.displayName.equals(needle, true) ||
+                        p.panelName.contains(needle, true)
                 }
             } else null
 
             val targetHosts = when {
-                matchedPanel != null -> matchedPanel.hosts.take(4)
-                selectedDirectoryHosts.isNotEmpty() -> selectedDirectoryHosts.take(12)
-                else -> directory.flatMap { it.hosts.take(1) }.take(25)
+                matchedPanel != null -> matchedPanel.hosts
+                    .map { HttpClients.normalizeBaseUrl(it) }
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.lowercase() }
+                normalizedSelected.isNotEmpty() -> normalizedSelected
+                else -> allDirectoryHosts
             }
-            targetHosts.forEachIndexed { idx, h ->
+            for ((idx, normHost) in targetHosts.withIndex()) {
+                if (out.size >= maxJobs) break
+                val key = "${normHost.lowercase()}|${c.username}|${c.password}"
+                if (!seenKeys.add(key)) continue
+                val resolvedPanelName = matchedPanel?.effectiveTitle()
+                    ?: hostToPanelName[normHost.lowercase()]
+                    ?: c.panelCodeOrName
                 out.add(
                     c.copy(
                         id = "${c.id}_fb_$idx",
-                        host = HttpClients.normalizeBaseUrl(h),
-                        panelCodeOrName = matchedPanel?.panelName ?: c.panelCodeOrName
+                        host = normHost,
+                        panelCodeOrName = resolvedPanelName
                     )
                 )
             }
         }
-        return out.distinctBy { "${it.host.lowercase()}|${it.username}|${it.password}" }.take(8192)
+        return out
     }
 
     private suspend fun pickClient(useProxyPool: Boolean, timeoutSec: Long): OkHttpClient {

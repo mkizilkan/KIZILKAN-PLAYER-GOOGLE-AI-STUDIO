@@ -292,14 +292,17 @@ class MainActivity : AppCompatActivity() {
     private fun dispatchShortcutToViewModel(vm: MainViewModel, intent: Intent?) {
         when (intent?.action) {
             ShortcutHelper.ACTION_SHORTCUT_SEARCH -> {
+                ShortcutHelper.reportShortcutUsed(this, ShortcutHelper.ID_SEARCH)
                 vm.openSearch()
                 return
             }
             ShortcutHelper.ACTION_SHORTCUT_FAVORITES -> {
+                ShortcutHelper.reportShortcutUsed(this, ShortcutHelper.ID_FAVORITES)
                 vm.selectSection(AppSection.FAVORITES)
                 return
             }
             ShortcutHelper.ACTION_SHORTCUT_EPG -> {
+                ShortcutHelper.reportShortcutUsed(this, ShortcutHelper.ID_EPG)
                 vm.selectSection(AppSection.LIVE)
                 pendingShortcutRoute = ActiveModalRoute.EPG
                 return
