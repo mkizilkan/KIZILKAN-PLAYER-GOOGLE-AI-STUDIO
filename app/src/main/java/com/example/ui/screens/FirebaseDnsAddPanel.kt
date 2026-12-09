@@ -37,7 +37,7 @@ import androidx.core.net.toUri
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
@@ -669,7 +669,7 @@ private fun PanelInfoDetailDialog(
                                             },
                                             modifier = Modifier.size(40.dp)
                                         ) {
-                                            Icon(Icons.Default.OpenInNew, contentDescription = "$label bağlantısını aç", tint = palette.primary, modifier = Modifier.size(18.dp))
+                                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "$label bağlantısını aç", tint = palette.primary, modifier = Modifier.size(18.dp))
                                         }
                                     }
                                     OutlinedButton(

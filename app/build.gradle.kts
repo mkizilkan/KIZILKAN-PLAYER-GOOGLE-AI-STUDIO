@@ -74,6 +74,8 @@ android {
         // E2: Force English JVM locale so Turkish lowercase ('I' -> 'ı') never breaks Conscrypt/Robolectric
         test.systemProperty("user.language", "en")
         test.systemProperty("user.country", "US")
+        test.maxHeapSize = "2g"
+        test.jvmArgs("-XX:MaxMetaspaceSize=512m")
         val envRoboDir = System.getenv("ROBOLECTRIC_DEPS_DIR")?.takeIf { it.isNotBlank() }?.let { file(it) }
         val localRoboDir = envRoboDir ?: file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
         if (localRoboDir.exists()) {

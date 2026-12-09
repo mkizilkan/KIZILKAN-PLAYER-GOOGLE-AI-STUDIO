@@ -26,24 +26,31 @@ jobs:
           SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" --install "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" >/dev/null 2>&1 || true
+            "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0"
+          else
+            echo "::warning::sdkmanager bulunamadı ($SDKMANAGER), kurulu Android SDK kullanılacak."
           fi
 
-      # DÜZELTME H2: Anahtar artık HER derlemede yeniden ÜRETİLMEZ.
-      # Sabit anahtar GitHub Secret'tan gelir -> her yeni APK bir öncekinin ÜSTÜNE kurulur, veri korunur.
-      # Secret yoksa derleme BİLEREK durur (rastgele anahtarla imzalı, üstüne kurulamayan APK üretmemek için).
-      - name: Restore fixed signing keystore (secret)
+      # DÜZELTME H2: Anahtar her derlemede yeniden ÜRETİLMEZ (rastgele anahtar YASAK).
+      # Önce GitHub Secret (DEBUG_KEYSTORE_BASE64), tanımlı değilse depodaki sabit debug.keystore.base64 kullanılır.
+      # İkisi de yoksa derleme bilerek durur (üstüne kurulamayan rastgele imzalı APK üretilmez).
+      - name: Restore fixed signing keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
-            echo "::error::DEBUG_KEYSTORE_BASE64 secret tanımlı değil. Rastgele anahtarla APK üretilmeyecek (üstüne kurulamaz, veri kaybettirir)."
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Sabit imza anahtarı GitHub Secret (DEBUG_KEYSTORE_BASE64) üzerinden yükleniyor..."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
+            echo "DEBUG_KEYSTORE_BASE64 secret tanımlı değil; depodaki sabit debug.keystore.base64 kullanılıyor..."
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          else
+            echo "::error::Sabit imza anahtarı bulunamadı (ne DEBUG_KEYSTORE_BASE64 secret ne de debug.keystore.base64 mevcut). Rastgele anahtarla APK üretilmeyecek."
             exit 1
           fi
-          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
-          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          KEYTOOL_OUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey)
           echo "Anahtar parmak izi (her derlemede AYNI olmalı):"
-          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256:" | head -1
+          printf '%s\n' "$KEYTOOL_OUT" | grep -m 1 -E "SHA256:"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -52,25 +59,33 @@ jobs:
 
       - name: Unit tests
         run: |
+          GRADLE_ARGS="-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
           if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
-            ./gradlew :app:testDebugUnitTest --no-daemon
+            ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace "$GRADLE_ARGS"
           else
-            gradle :app:testDebugUnitTest --no-daemon
+            gradle :app:testDebugUnitTest --no-daemon --stacktrace "$GRADLE_ARGS"
           fi
 
       - name: Build Debug APK
         run: |
+          GRADLE_ARGS="-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
           if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
-            ./gradlew :app:assembleDebug --no-daemon
+            chmod +x ./gradlew
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace "$GRADLE_ARGS"
           else
-            gradle :app:assembleDebug --no-daemon
+            gradle :app:assembleDebug --no-daemon --stacktrace "$GRADLE_ARGS"
           fi
 
       - name: Verify APK signature is the fixed key
         run: |
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -E "SHA-256 digest" | head -1
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner bulunamadı ($ANDROID_HOME/build-tools)"
+            exit 1
+          fi
+          CERT_OUT=$("$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk)
+          printf '%s\n' "$CERT_OUT" | grep -m 1 -E "SHA-256 digest"
 
       - name: Rename APK
         run: |
