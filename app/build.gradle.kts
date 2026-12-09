@@ -16,7 +16,7 @@ android {
     targetSdk = 36
     val appMajor = 1
     val appMinor = 5
-    val appPatch = 1
+    val appPatch = 2
     val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
     versionCode = appMajor * 10000 + appMinor * 100 + appPatch
     versionName = if (ciRun != null) "$appMajor.$appMinor.$appPatch.$ciRun" else "$appMajor.$appMinor.$appPatch"
