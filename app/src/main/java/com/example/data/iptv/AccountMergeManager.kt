@@ -85,14 +85,15 @@ class AccountMergeManager(
         val mergedBackupHosts = collectDistinctHosts(allMembers)
             .filter { HttpClients.canonicalEndpointKey(it) != primaryHost }
 
-        val mergedBinding = mergeServerCodeBindings(primary, duplicates)
+        val mergedServerCodeJson = mergeServerCodeSources(primary, duplicates)
+        val mergedBinding = ServerCodeBinding.fromJson(mergedServerCodeJson)
 
         var migratedRows = 0
 
         db.withTransaction {
             val updatedPrimary = primary.copy(
                 backupHostsJson = HttpClients.encodeStringList(mergedBackupHosts),
-                serverCodeSourcesJson = mergedBinding?.toJson() ?: primary.serverCodeSourcesJson,
+                serverCodeSourcesJson = mergedServerCodeJson,
                 lastUpdatedAt = System.currentTimeMillis()
             )
             db.playlistDao().upsert(updatedPrimary)
@@ -349,15 +350,69 @@ class AccountMergeManager(
                     }
                 }
             }
+            for (member in members) {
+                if (ServerCodeBinding.fromJson(member.serverCodeSourcesJson) == null) {
+                    val legacyUrls = HttpClients.parseStringList(member.serverCodeSourcesJson)
+                    for (legacyUrl in legacyUrls) {
+                        val trimmed = legacyUrl.trim()
+                        if (trimmed.isBlank()) continue
+                        val o = PanelOrigin(
+                            source = if (trimmed.contains("masteriptv", ignoreCase = true)) {
+                                DirectorySource.MASTERIPTV
+                            } else {
+                                DirectorySource.SPLAYER
+                            },
+                            baseUrl = trimmed,
+                            panelName = seed.panelName.ifBlank { member.name },
+                            realCode = seed.code.takeIf { it.isNotBlank() },
+                            hosts = emptyList(),
+                            userAgent = ""
+                        )
+                        val k = originKey(o)
+                        if (!origins.containsKey(k)) {
+                            origins[k] = o
+                        }
+                    }
+                }
+            }
             val mergedUa = bindings.firstNotNullOfOrNull { it.userAgent.takeIf { ua -> ua.isNotBlank() } }.orEmpty()
+            val mergedCode = seed.code.ifBlank { bindings.firstOrNull { it.code.isNotBlank() }?.code.orEmpty() }
+            val mergedPreferred = seed.preferredServer.ifBlank {
+                bindings.firstOrNull { it.preferredServer.isNotBlank() }?.preferredServer.orEmpty()
+            }
+            val mergedValidated = LinkedHashMap<String, String>().apply {
+                (listOf(seed) + bindings).flatMap { it.validatedHosts }.forEach { h ->
+                    if (h.isNotBlank()) putIfAbsent(HttpClients.canonicalEndpointKey(h), h)
+                }
+            }.values.toList()
+            val mergedSelected = LinkedHashMap<String, String>().apply {
+                (listOf(seed) + bindings).flatMap { it.selectedHosts }.forEach { h ->
+                    if (h.isNotBlank()) putIfAbsent(HttpClients.canonicalEndpointKey(h), h)
+                }
+            }.values.toList()
             return seed.copy(
+                code = mergedCode,
+                preferredServer = mergedPreferred,
                 sources = origins.values.toList(),
-                validatedHosts = bindings.flatMap { it.validatedHosts }.distinct(),
-                selectedHosts = bindings.flatMap { it.selectedHosts }.distinct(),
+                validatedHosts = mergedValidated,
+                selectedHosts = mergedSelected,
                 autoResolve = true,
                 allowDirectoryAlternatives = true,
                 userAgent = seed.userAgent.ifBlank { mergedUa }
             )
+        }
+
+        /**
+         * H1 full merger: merges structured ServerCodeBinding JSON objects across primary and duplicates.
+         * If no member has a structured binding, falls back to merging legacy plain string arrays;
+         * if none exist either, leaves primary.serverCodeSourcesJson untouched.
+         */
+        fun mergeServerCodeSources(primary: PlaylistEntity, duplicates: List<PlaylistEntity>): String {
+            val structured = mergeServerCodeBindings(primary, duplicates)
+            if (structured != null) return structured.toJson()
+            val members = listOf(primary) + duplicates
+            val legacy = members.flatMap { HttpClients.parseStringList(it.serverCodeSourcesJson) }.distinct()
+            return if (legacy.isNotEmpty()) HttpClients.encodeStringList(legacy) else primary.serverCodeSourcesJson
         }
     }
 }

@@ -45,6 +45,7 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val CURRENT_VERSION = 4
+        const val DB_NAME = "kizilkan_player_native.db"
 
         /**
          * Şema Politikası (H3):
@@ -65,12 +66,19 @@ abstract class AppDatabase : RoomDatabase() {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
-                    "kizilkan_player_native.db"
+                    DB_NAME
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                     .addMigrations(MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
+            }
+        }
+
+        fun closeAndClearInstance() {
+            synchronized(this) {
+                runCatching { INSTANCE?.close() }
+                INSTANCE = null
             }
         }
     }

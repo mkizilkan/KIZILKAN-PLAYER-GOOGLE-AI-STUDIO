@@ -92,21 +92,30 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Search
 import com.example.data.db.ChannelOverrideEntity
 import com.example.data.db.DownloadEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.iptv.PlaylistExpiry
 import com.example.data.iptv.ServerCodeResolver
 import com.example.data.net.HttpClients
+import com.example.data.prefs.AutoRefreshIntervals
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.RemoteKeyDispatcher
+import com.example.ui.viewmodel.DnsProbeInfo
 import java.text.NumberFormat
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditPlaylistScreen(
     playlist: PlaylistEntity,
+    playlistAutoRefreshMinutes: Int = AutoRefreshIntervals.MODE_GLOBAL,
+    onSetPlaylistAutoRefreshMinutes: (Int) -> Unit = {},
     onClose: () -> Unit,
     onSave: (PlaylistEntity) -> Unit
 ) {
@@ -127,6 +136,7 @@ fun EditPlaylistScreen(
     val existingHeaders = remember(playlist.id) { HttpClients.parseHeadersMap(playlist.customHeadersJson) }
     var customUa by remember(playlist.id) { mutableStateOf(existingHeaders["User-Agent"].orEmpty()) }
     var newBackupDns by remember { mutableStateOf("") }
+    var selectedRefreshMode by remember(playlist.id, playlistAutoRefreshMinutes) { mutableStateOf(playlistAutoRefreshMinutes) }
     val backupHosts = remember(playlist.id) {
         mutableStateListOf<String>().apply { addAll(ServerCodeResolver.parseBackupHosts(playlist.backupHostsJson)) }
     }
@@ -136,6 +146,7 @@ fun EditPlaylistScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -168,6 +179,7 @@ fun EditPlaylistScreen(
                                 backupHostsJson = ServerCodeResolver.encodeBackupHosts(backupHosts),
                                 customHeadersJson = HttpClients.encodeHeadersMap(updatedHeaders)
                             )
+                            onSetPlaylistAutoRefreshMinutes(selectedRefreshMode)
                             onSave(updated)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
@@ -221,7 +233,10 @@ fun EditPlaylistScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 listOf("MAG254", "MAG320").forEach { p ->
                                     FilterChip(selected = profile == p, onClick = { profile = p }, label = { Text(p) })
                                 }
@@ -298,6 +313,36 @@ fun EditPlaylistScreen(
                     }
                 }
             }
+
+            // Per-Playlist Auto-Refresh Override (4b)
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(14.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Liste Bazlı Otomatik Yenileme", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                        Text(
+                            "Bu liste için genel yenileme aralığını geçersiz kılabilirsiniz.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AutoRefreshIntervals.PLAYLIST_CHOICES_MIN.forEach { (mins, label) ->
+                                FilterChip(
+                                    selected = selectedRefreshMode == mins,
+                                    onClick = { selectedRefreshMode = mins },
+                                    label = { Text(label) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = palette.primary,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
@@ -328,7 +373,12 @@ fun PlaylistSelectScreen(
     refreshAllStatus: String = "",
     onRefreshAll: () -> Unit = {},
     onCancelRefreshAll: () -> Unit = {},
+    isPlayerOpen: Boolean = false,
     onTestConnection: suspend (PlaylistEntity) -> Pair<Boolean, String> = { true to "Bağlantı hazır." },
+    onTestAllDns: suspend (PlaylistEntity) -> List<DnsProbeInfo> = { emptyList() },
+    onPromoteDns: suspend (PlaylistEntity, String) -> Boolean = { _, _ -> false },
+    onTestVideoStream: suspend (PlaylistEntity) -> Pair<Boolean, String> = { false to "Desteklenmiyor" },
+    onTestSpeed: suspend (PlaylistEntity) -> Pair<Boolean, String> = { false to "Desteklenmiyor" },
     onShowMessage: (String) -> Unit = {}
 ) {
     BackHandler { onClose() }
@@ -337,15 +387,23 @@ fun PlaylistSelectScreen(
     val numberFormat = remember { NumberFormat.getIntegerInstance(Locale.forLanguageTag("tr-TR")) }
 
     var typeFilter by rememberSaveable { mutableStateOf("all") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSortDialog by remember { mutableStateOf(false) }
     var reorderMode by rememberSaveable { mutableStateOf(false) }
     var infoPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var pendingDeletePlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var focusTargetPlaylistId by remember { mutableStateOf<String?>(null) }
     val focusRequesters = remember { mutableMapOf<String, FocusRequester>() }
 
     val xtreamCount = remember(playlists) { playlists.count { it.source == "xtream" } }
     val magCount = remember(playlists) { playlists.count { it.source == "stalker" } }
     val m3uCount = remember(playlists) { playlists.count { it.source == "m3u_url" || it.source == "m3u_file" } }
+    val expiredCount = remember(playlists) {
+        playlists.count { pl ->
+            val ms = PlaylistExpiry.parseMs(pl.expDate)
+            ms != null && PlaylistExpiry.remainingDays(ms) <= 0
+        }
+    }
 
     // If active filter becomes empty (e.g. after delete), fall back to "all"
     LaunchedEffect(playlists, typeFilter) {
@@ -353,17 +411,30 @@ fun PlaylistSelectScreen(
             "xtream" -> xtreamCount == 0
             "stalker" -> magCount == 0
             "m3u" -> m3uCount == 0
+            "expired" -> expiredCount == 0
             else -> false
         }
         if (emptyFilter) typeFilter = "all"
     }
 
-    val visiblePlaylists = remember(playlists, typeFilter) {
-        when (typeFilter) {
+    val visiblePlaylists = remember(playlists, typeFilter, searchQuery) {
+        val byType = when (typeFilter) {
             "xtream" -> playlists.filter { it.source == "xtream" }
             "stalker" -> playlists.filter { it.source == "stalker" }
             "m3u" -> playlists.filter { it.source == "m3u_url" || it.source == "m3u_file" }
+            "expired" -> playlists.filter { pl ->
+                val ms = PlaylistExpiry.parseMs(pl.expDate)
+                ms != null && PlaylistExpiry.remainingDays(ms) <= 0
+            }
             else -> playlists
+        }
+        val q = searchQuery.trim()
+        if (q.isEmpty()) byType else byType.filter { pl ->
+            pl.name.contains(q, ignoreCase = true) ||
+                pl.url.contains(q, ignoreCase = true) ||
+                pl.stalkerPortal.contains(q, ignoreCase = true) ||
+                pl.username.contains(q, ignoreCase = true) ||
+                pl.stalkerMac.contains(q, ignoreCase = true)
         }
     }
 
@@ -385,6 +456,7 @@ fun PlaylistSelectScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -393,48 +465,72 @@ fun PlaylistSelectScreen(
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Y1: Single-line title row with zero button wrap on narrow screens
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            IconButton(onClick = onClose, modifier = Modifier.testTag("playlist_select_back")) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
-                            }
-                            Column {
-                                Text(
-                                    "Kayıtlı Listelerim",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    "Sıra: ${sortMode.label}${if (pinnedFirst && pinnedIds.isNotEmpty()) " • Sabitler üstte" else ""}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                        IconButton(onClick = onClose, modifier = Modifier.testTag("playlist_select_back")) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onRunHealthCheck, modifier = Modifier.testTag("playlist_health_btn")) {
-                                Icon(Icons.Default.HealthAndSafety, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Sağlık")
-                            }
-                            Button(
-                                onClick = onAddNew,
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                                modifier = Modifier.testTag("playlist_select_add_btn")
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Ekle")
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Kayıtlı Listelerim",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "Sıra: ${sortMode.label}${if (pinnedFirst && pinnedIds.isNotEmpty()) " • Sabitler üstte" else ""}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
+                    }
+
+                    // Y1: Equal-width Sağlık + Ekle primary row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRunHealthCheck,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("playlist_health_btn")
+                        ) {
+                            Icon(Icons.Default.HealthAndSafety, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sağlık", maxLines = 1)
+                        }
+                        Button(
+                            onClick = onAddNew,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("playlist_select_add_btn")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Ekle", maxLines = 1)
+                        }
+                    }
+
+                    // 4b: Playlist Search bar
+                    if (playlists.size > 1 && !reorderMode) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Liste adı, host veya kullanıcı ara…") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("playlist_search_input")
+                        )
                     }
 
                     // Action row: Sort dialog + Reorder mode + Refresh All (A3)
@@ -514,6 +610,7 @@ fun PlaylistSelectScreen(
                             if (xtreamCount > 0) add("xtream" to "Xtream ($xtreamCount)")
                             if (magCount > 0) add("stalker" to "MAG ($magCount)")
                             if (m3uCount > 0) add("m3u" to "M3U ($m3uCount)")
+                            if (expiredCount > 0) add("expired" to "Süresi Dolan ($expiredCount)")
                         }
                         items(chips, key = { it.first }) { (key, label) ->
                             val selected = typeFilter == key
@@ -781,41 +878,72 @@ fun PlaylistSelectScreen(
                                     }
                                 }
                             } else {
-                                // Preserved standard action buttons + A1 Account Info Card trigger
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            onSelect(pl.id)
-                                            onClose()
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-                                        modifier = Modifier.testTag("select_pl_${pl.id}")
+                                // Y2: Equal-width clean action grid (>= 48dp touch targets) + confirmation before delete
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text(if (isSelected) "Aktif" else "Seç")
+                                        Button(
+                                            onClick = {
+                                                onSelect(pl.id)
+                                                onClose()
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("select_pl_${pl.id}")
+                                        ) {
+                                            Text(if (isSelected) "Aktif" else "Seç", maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { infoPlaylist = pl },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("info_pl_${pl.id}")
+                                        ) {
+                                            Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Bilgi", maxLines = 1)
+                                        }
                                     }
-                                    OutlinedButton(
-                                        onClick = { infoPlaylist = pl },
-                                        modifier = Modifier.testTag("info_pl_${pl.id}")
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Bilgi")
-                                    }
-                                    OutlinedButton(onClick = { onEdit(pl) }) {
-                                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Düzenle")
-                                    }
-                                    OutlinedButton(onClick = { onRefresh(pl) }) {
-                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Yenile")
-                                    }
-                                    IconButton(onClick = { onDelete(pl.id) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Sil", tint = palette.danger)
+                                        OutlinedButton(
+                                            onClick = { onEdit(pl) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("edit_pl_${pl.id}")
+                                        ) {
+                                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Düzenle", maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onRefresh(pl) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("refresh_pl_${pl.id}")
+                                        ) {
+                                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Yenile", maxLines = 1)
+                                        }
+                                        IconButton(
+                                            onClick = { pendingDeletePlaylist = pl },
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("delete_pl_${pl.id}")
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Sil", tint = palette.danger)
+                                        }
                                     }
                                 }
                             }
@@ -827,10 +955,59 @@ fun PlaylistSelectScreen(
         }
     }
 
+    pendingDeletePlaylist?.let { targetPl ->
+        AlertDialog(
+            onDismissRequest = { pendingDeletePlaylist = null },
+            containerColor = palette.surface,
+            title = {
+                Text(
+                    "Listeyi Sil",
+                    color = palette.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("confirm_delete_playlist_dialog")
+                )
+            },
+            text = {
+                Text(
+                    "\"${targetPl.name}\" listesi ve ona bağlı önbellek öğeleri kalıcı olarak silinsin mi?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val idToDelete = targetPl.id
+                        pendingDeletePlaylist = null
+                        onDelete(idToDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger),
+                    modifier = Modifier.testTag("confirm_delete_playlist_btn")
+                ) {
+                    Text("Sil")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeletePlaylist = null },
+                    modifier = Modifier.testTag("cancel_delete_playlist_btn")
+                ) {
+                    Text("Vazgeç")
+                }
+            }
+        )
+    }
+
     infoPlaylist?.let { targetPl ->
+        val freshPl = playlists.firstOrNull { it.id == targetPl.id } ?: targetPl
         AccountInfoDialog(
-            playlist = targetPl,
+            playlist = freshPl,
+            isPlayerOpen = isPlayerOpen,
             onTestConnection = onTestConnection,
+            onTestAllDns = onTestAllDns,
+            onPromoteDns = onPromoteDns,
+            onTestVideoStream = onTestVideoStream,
+            onTestSpeed = onTestSpeed,
             onShowMessage = onShowMessage,
             onDismiss = { infoPlaylist = null }
         )
@@ -918,7 +1095,11 @@ fun PlaylistSelectScreen(
 fun HiddenManagerScreen(
     overrides: List<ChannelOverrideEntity>,
     categories: List<String>,
-    parentalPin: String,
+    parentalPin: String = "",
+    requirePin: Boolean = parentalPin.isNotBlank(),
+    onVerifyPin: ((String) -> Boolean)? = null,
+    lockedCategories: Set<String> = emptySet(),
+    onToggleCategoryLocked: (String) -> Unit = {},
     onClose: () -> Unit,
     onToggleCategoryHidden: (String, Boolean) -> Unit,
     onRenameTarget: (ChannelOverrideEntity, String) -> Unit,
@@ -927,12 +1108,18 @@ fun HiddenManagerScreen(
     BackHandler { onClose() }
     val palette = LocalKizilkanPalette.current
     var pinInput by remember { mutableStateOf("") }
-    var unlocked by remember(parentalPin) { mutableStateOf(parentalPin.isBlank()) }
+    var pinError by remember { mutableStateOf(false) }
+    var unlocked by remember(requirePin) { mutableStateOf(!requirePin) }
+    val verifyPin: (String) -> Boolean = onVerifyPin ?: { input -> parentalPin.isNotBlank() && input == parentalPin }
 
     Surface(color = palette.background, modifier = Modifier.fillMaxSize()) {
         if (!unlocked) {
             Column(
-                modifier = Modifier.fillMaxSize().padding(32.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(32.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -942,15 +1129,38 @@ fun HiddenManagerScreen(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = pinInput,
-                    onValueChange = { pinInput = it },
+                    onValueChange = {
+                        pinInput = it.filter(Char::isDigit).take(8)
+                        pinError = false
+                    },
                     label = { Text("Ebeveyn PIN") },
-                    singleLine = true
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    isError = pinError,
+                    singleLine = true,
+                    modifier = Modifier.testTag("hidden_pin_input")
                 )
+                if (pinError) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Hatalı PIN. Tekrar deneyin.",
+                        color = palette.danger,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag("hidden_pin_error")
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = { if (pinInput == parentalPin) unlocked = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary)
+                        onClick = {
+                            if (verifyPin(pinInput)) {
+                                pinError = false
+                                unlocked = true
+                            } else {
+                                pinError = true
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                        modifier = Modifier.testTag("hidden_pin_submit_btn")
                     ) { Text("Kilidi Aç") }
                     OutlinedButton(onClick = onClose) { Text("İptal") }
                 }
@@ -962,7 +1172,9 @@ fun HiddenManagerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .padding(horizontal = 20.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .testTag("hidden_mgr_content"),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
@@ -973,32 +1185,43 @@ fun HiddenManagerScreen(
                     IconButton(onClick = onClose, modifier = Modifier.testTag("hidden_mgr_back")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
                     }
-                    Text("Gizleme ve Yeniden Adlandırma", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
+                    Text("Gizleme, Kilitleme ve Adlandırma", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
                 }
             }
 
             item {
-                Text("KATEGORİ GİZLEME", style = MaterialTheme.typography.labelLarge, color = palette.primary)
+                Text("KATEGORİ GİZLEME VE KİLİTLEME", style = MaterialTheme.typography.labelLarge, color = palette.primary)
             }
             items(categories.filter { it != "Tümü" && it != "Favoriler" && it != "Son İzlenenler" }.take(80)) { cat ->
                 val ov = overrides.firstOrNull { it.targetType == "category" && it.targetKey == cat }
                 val isHidden = ov?.isHidden == true
+                val isLocked = lockedCategories.any { it.equals(cat, ignoreCase = true) }
                 Card(colors = CardDefaults.cardColors(containerColor = palette.surface), shape = RoundedCornerShape(10.dp)) {
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
                             ov?.customName?.ifBlank { cat } ?: cat,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = if (isHidden) palette.textSecondary else palette.textPrimary,
-                            modifier = Modifier.weight(1f)
+                            color = if (isHidden) palette.textSecondary else palette.textPrimary
                         )
-                        OutlinedButton(onClick = { onToggleCategoryHidden(cat, !isHidden) }) {
-                            Icon(if (isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (isHidden) "Göster" else "Gizle")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onToggleCategoryHidden(cat, !isHidden) }) {
+                                Icon(if (isHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isHidden) "Göster" else "Gizle")
+                            }
+                            OutlinedButton(onClick = { onToggleCategoryLocked(cat) }) {
+                                Icon(
+                                    if (isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = if (isLocked) palette.warning else palette.textPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isLocked) "Kilidi Aç" else "Kilitle")
+                            }
                         }
                     }
                 }
@@ -1067,6 +1290,7 @@ fun DownloadsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

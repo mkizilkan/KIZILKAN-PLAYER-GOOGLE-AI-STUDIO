@@ -129,7 +129,7 @@ object RemoteKeyDispatcher {
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tvFocusSurface(
     selected: Boolean = false,
-    scaleOnFocus: Float = 1.06f,
+    scaleOnFocus: Float = 1.0f,
     shape: Shape = RoundedCornerShape(12.dp),
     baseBackground: Color = Color.Transparent,
     onFocused: (() -> Unit)? = null,

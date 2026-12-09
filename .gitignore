@@ -16,3 +16,10 @@
 local.properties
 .env
 debug.keystore
+*.keystore
+*.jks
+*.p12
+*.pem
+*.apk
+*.aab
+

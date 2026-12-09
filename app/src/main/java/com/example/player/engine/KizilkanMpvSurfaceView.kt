@@ -187,10 +187,11 @@ class KizilkanMpvSurfaceView(
         isLive: Boolean,
         bufferProfile: BufferProfile,
         softwareDecode: Boolean = false,
-        resumeSec: Double = 0.0
+        resumeSec: Double = 0.0,
+        fineBufferDelaySec: Double? = null
     ) {
         if (!surfaceReady) {
-            pendingLoad = { loadSource(url, headers, isLive, bufferProfile, softwareDecode, resumeSec) }
+            pendingLoad = { loadSource(url, headers, isLive, bufferProfile, softwareDecode, resumeSec, fineBufferDelaySec) }
             return
         }
         if (!initialized || destroyed.get()) return
@@ -218,7 +219,8 @@ class KizilkanMpvSurfaceView(
                 p.setOptionString("demuxer-lavf-probesize", "2097152")
                 p.setOptionString("demuxer-lavf-analyzeduration", "2.0")
             }
-            p.setPropertyDouble("demuxer-readahead-secs", bufferProfile.mpvReadaheadSec)
+            val resolvedBuf = com.example.data.prefs.BufferTuning.resolve(bufferProfile, fineBufferDelaySec)
+            p.setPropertyDouble("demuxer-readahead-secs", resolvedBuf.mpvReadaheadSec)
 
             val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
             val ref = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value

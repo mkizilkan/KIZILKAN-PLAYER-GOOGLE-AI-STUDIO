@@ -12,6 +12,8 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -92,6 +95,7 @@ import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.RemoteKeyDispatcher
 import com.example.ui.viewmodel.LocalMediaEntry
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MediaCenterScreen(
     files: List<LocalMediaEntry>,
@@ -141,6 +145,7 @@ fun MediaCenterScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -173,7 +178,10 @@ fun MediaCenterScreen(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     listOf("video" to "Videolar", "audio" to "Müzik / Ses", "photo" to "Fotoğraflar").forEach { (key, label) ->
                         FilterChip(
                             selected = activeTab == key,
@@ -346,6 +354,8 @@ private fun PhotoViewerOverlay(
 fun ProfileSelectScreen(
     profiles: List<ProfileEntity>,
     activeProfileId: String,
+    isStartupGate: Boolean = false,
+    onExitApp: () -> Unit = {},
     onClose: () -> Unit,
     onSelectProfile: (String) -> Unit,
     onCreateProfile: (name: String, isChild: Boolean, pin: String?) -> Unit,
@@ -355,7 +365,9 @@ fun ProfileSelectScreen(
     onVerifyProfileRecoveryCode: (ProfileEntity, String) -> Boolean = { _, _ -> false },
     onDeleteProfile: (String) -> Unit
 ) {
-    BackHandler { onClose() }
+    BackHandler {
+        if (isStartupGate) onExitApp() else onClose()
+    }
     DisposableEffect(Unit) {
         RemoteKeyDispatcher.isTextInputFocused = true
         onDispose { RemoteKeyDispatcher.isTextInputFocused = false }
@@ -371,17 +383,20 @@ fun ProfileSelectScreen(
 
     val avatarColors = listOf(Color(0xFFE50914), Color(0xFF0072D2), Color(0xFF10B981), Color(0xFFF59E0B), Color(0xFF8B5CF6))
 
-    Surface(color = palette.background, modifier = Modifier.fillMaxSize()) {
+    Surface(color = palette.background, modifier = Modifier.fillMaxSize().testTag(if (isStartupGate) "startup_profile_gate" else "profile_select_screen")) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onClose, modifier = Modifier.testTag("profile_select_back")) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
+                if (!isStartupGate) {
+                    IconButton(onClick = onClose, modifier = Modifier.testTag("profile_select_back")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = palette.textPrimary)
+                    }
                 }
                 Text("Kim İzliyor?", style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
             }
@@ -401,11 +416,11 @@ fun ProfileSelectScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .clickable {
-                                if (isLocked && !active) {
+                                if (isLocked && (!active || isStartupGate)) {
                                     unlockTarget = prof to "switch"
                                 } else {
                                     onSelectProfile(prof.id)
-                                    onClose()
+                                    if (!isStartupGate) onClose()
                                 }
                             }
                             .testTag("profile_card_${prof.id}")
@@ -546,7 +561,7 @@ fun ProfileSelectScreen(
                 when (action) {
                     "switch" -> {
                         onSelectProfile(prof.id)
-                        onClose()
+                        if (!isStartupGate) onClose()
                     }
                     "manage_pin" -> pinManageTarget = prof
                     "delete" -> onDeleteProfile(prof.id)
@@ -594,6 +609,7 @@ fun StatsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -685,6 +701,7 @@ fun StatsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProxyAndHealthScreen(
     proxies: List<ProxyEntity>,
@@ -710,6 +727,7 @@ fun ProxyAndHealthScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -771,7 +789,10 @@ fun ProxyAndHealthScreen(
                             maxLines = 5,
                             modifier = Modifier.fillMaxWidth().testTag("proxy_input_field")
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Button(
                                 onClick = {
                                     onImportProxies(proxyInput)

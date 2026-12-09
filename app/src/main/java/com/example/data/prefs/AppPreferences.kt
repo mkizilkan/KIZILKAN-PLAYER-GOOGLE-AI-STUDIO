@@ -143,12 +143,138 @@ data class ColoredRemoteMap(
     }
 }
 
+/**
+ * Fine-grained live/VOD buffer tuning (4b: 0 / 0.3 / 0.45 / 1 / 1.5 / 2.5 / 4 / 6 sn).
+ * Guarantees Media3 DefaultLoadControl invariants:
+ *   minBufferMs >= playbackMs && minBufferMs >= rebufferMs && maxBufferMs >= minBufferMs
+ */
+data class ResolvedBufferConfig(
+    val label: String,
+    val playbackMs: Int,
+    val rebufferMs: Int,
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val mpvReadaheadSec: Double
+)
+
+object BufferTuning {
+    val FINE_PRESETS_SEC: List<Double> = listOf(0.0, 0.3, 0.45, 1.0, 1.5, 2.5, 4.0, 6.0)
+
+    fun formatSec(sec: Double): String = when {
+        sec <= 0.0 -> "0 sn"
+        sec == 0.3 -> "0,3 sn"
+        sec == 0.45 -> "0,45 sn"
+        sec == 1.5 -> "1,5 sn"
+        sec == 2.5 -> "2,5 sn"
+        else -> "${sec.toInt()} sn"
+    }
+
+    fun resolve(profile: BufferProfile, fineDelaySec: Double?): ResolvedBufferConfig {
+        val raw = fineDelaySec ?: -1.0
+        if (raw < 0.0) {
+            return ResolvedBufferConfig(
+                label = profile.label,
+                playbackMs = profile.playbackMs,
+                rebufferMs = profile.rebufferMs,
+                minBufferMs = profile.minBufferMs,
+                maxBufferMs = profile.maxBufferMs,
+                mpvReadaheadSec = profile.mpvReadaheadSec
+            )
+        }
+        val clampedSec = raw.coerceIn(0.0, 6.0)
+        val playbackMs = (clampedSec * 1000.0).toInt().coerceAtLeast(0)
+        val rebufferMs = if (playbackMs == 0) 250 else (playbackMs * 1.5).toInt().coerceAtLeast(playbackMs + 250)
+        val minBufferMs = maxOf(rebufferMs, playbackMs + 1000, 1500)
+        val maxBufferMs = maxOf(minBufferMs * 3, minBufferMs + 10_000, 15_000)
+        val mpvSec = if (clampedSec <= 0.0) 0.25 else clampedSec
+        return ResolvedBufferConfig(
+            label = formatSec(clampedSec),
+            playbackMs = playbackMs,
+            rebufferMs = rebufferMs,
+            minBufferMs = minBufferMs,
+            maxBufferMs = maxBufferMs,
+            mpvReadaheadSec = mpvSec
+        )
+    }
+}
+
+/**
+ * Per-playlist auto-refresh interval encoding stored in DataStore JSON map:
+ * -1 = Use Global setting, 0 = Disabled, >0 = interval in minutes (5, 15, 30, 60, 360, 720, 1440, 10080, 43200).
+ */
+object AutoRefreshIntervals {
+    const val MODE_GLOBAL = -1
+    const val MODE_OFF = 0
+
+    val GLOBAL_CHOICES_MIN: List<Pair<Int, String>> = listOf(
+        5 to "5 dk",
+        15 to "15 dk",
+        30 to "30 dk",
+        60 to "1 saat",
+        360 to "6 saat",
+        720 to "12 saat",
+        1440 to "24 saat",
+        10080 to "7 gün",
+        43200 to "1 ay"
+    )
+
+    val PLAYLIST_CHOICES_MIN: List<Pair<Int, String>> = listOf(
+        MODE_GLOBAL to "Genel",
+        MODE_OFF to "Kapalı"
+    ) + GLOBAL_CHOICES_MIN
+
+    fun labelForMinutes(minutes: Int): String =
+        PLAYLIST_CHOICES_MIN.firstOrNull { it.first == minutes }?.second
+            ?: if (minutes >= 60 && minutes % 60 == 0) "${minutes / 60} saat" else "$minutes dk"
+
+    fun parsePerPlaylistMap(rawJson: String): Map<String, Int> {
+        val parsed = com.example.data.iptv.SimpleJson.parse(rawJson) as? Map<*, *> ?: return emptyMap()
+        val out = linkedMapOf<String, Int>()
+        parsed.forEach { (k, v) ->
+            val key = k?.toString()?.trim().orEmpty()
+            val mins = when (v) {
+                is Number -> v.toInt()
+                is String -> v.trim().toIntOrNull()
+                else -> null
+            }
+            if (key.isNotBlank() && mins != null) out[key] = mins
+        }
+        return out
+    }
+
+    fun encodePerPlaylistMap(map: Map<String, Int>): String {
+        val sb = StringBuilder("{")
+        map.entries.forEachIndexed { idx, (k, v) ->
+            if (idx > 0) sb.append(',')
+            sb.append(com.example.data.iptv.SimpleJson.quote(k)).append(':').append(v)
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun effectiveIntervalMs(
+        playlistId: String,
+        globalEnabled: Boolean,
+        globalIntervalMinutes: Int,
+        perPlaylistMap: Map<String, Int>
+    ): Long? {
+        val override = perPlaylistMap[playlistId] ?: MODE_GLOBAL
+        val effectiveMin = when (override) {
+            MODE_OFF -> return null
+            MODE_GLOBAL -> if (globalEnabled) globalIntervalMinutes.coerceAtLeast(5) else return null
+            else -> override.coerceAtLeast(5)
+        }
+        return effectiveMin * 60_000L
+    }
+}
+
 data class UserSettings(
     val activeProfileId: String = "default",
     val activePlaylistId: String = "",
     val tvModeOverride: TvModeOverride = TvModeOverride.AUTO,
     val tvLayoutMode: TvLayoutMode = TvLayoutMode.COLUMNS,
     val bufferProfile: BufferProfile = BufferProfile.FAST,
+    val fineBufferDelaySec: Double = -1.0,
     val preferredEngine: PreferredEngine = PreferredEngine.AUTO,
     val timeshiftMode: TimeshiftMode = TimeshiftMode.ON_PAUSE,
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
@@ -159,6 +285,7 @@ data class UserSettings(
     val parentalEnabled: Boolean = false,
     val parentalPinHash: String = "",
     val parentalBlockedKeywords: String = "adult,xxx,18+,erotic,porno",
+    val hideAdultEnabled: Boolean = false,
     val sleepTimerMinutes: Int = 0,
     val defaultUserAgent: String = "KIZILKANPlayer/19.0 (Android)",
     val themeId: String = "netflix",
@@ -178,11 +305,17 @@ data class UserSettings(
     val backgroundPlaybackEnabled: Boolean = false,
     val autoRefreshEnabled: Boolean = false,
     val autoRefreshIntervalHours: Int = 24,
+    val autoRefreshIntervalMinutes: Int = 1440,
+    val playlistAutoRefreshJson: String = "{}",
     val lastAutoRefreshAt: Long = 0L,
-    val parentalLockedCategories: Set<String> = emptySet()
+    val parentalLockedCategories: Set<String> = emptySet(),
+    val homeShortcutsEnabled: Boolean = true
 ) {
     val coloredRemoteMap: ColoredRemoteMap
         get() = ColoredRemoteMap.fromJson(coloredRemoteJson)
+
+    val resolvedBufferConfig: ResolvedBufferConfig
+        get() = BufferTuning.resolve(bufferProfile, fineBufferDelaySec)
 }
 
 class AppPreferences(private val context: Context) {
@@ -192,6 +325,7 @@ class AppPreferences(private val context: Context) {
         val TV_MODE_OVERRIDE = stringPreferencesKey("tv_mode_override")
         val TV_LAYOUT_MODE = stringPreferencesKey("tv_layout_mode")
         val BUFFER_PROFILE = stringPreferencesKey("buffer_profile")
+        val FINE_BUFFER_DELAY_SEC = stringPreferencesKey("fine_buffer_delay_sec")
         val PREFERRED_ENGINE = stringPreferencesKey("preferred_engine")
         val TIMESHIFT_MODE = stringPreferencesKey("timeshift_mode")
         val ASPECT_RATIO_MODE = stringPreferencesKey("aspect_ratio_mode")
@@ -202,6 +336,7 @@ class AppPreferences(private val context: Context) {
         val PARENTAL_ENABLED = booleanPreferencesKey("parental_enabled")
         val PARENTAL_PIN_HASH = stringPreferencesKey("parental_pin_hash")
         val PARENTAL_KEYWORDS = stringPreferencesKey("parental_keywords")
+        val HIDE_ADULT_ENABLED = booleanPreferencesKey("hide_adult_enabled")
         val SLEEP_TIMER_MIN = intPreferencesKey("sleep_timer_min")
         val DEFAULT_UA = stringPreferencesKey("default_ua")
         val THEME_ID = stringPreferencesKey("theme_id")
@@ -221,50 +356,62 @@ class AppPreferences(private val context: Context) {
         val BACKGROUND_PLAYBACK_ENABLED = booleanPreferencesKey("background_playback_enabled")
         val AUTO_REFRESH_ENABLED = booleanPreferencesKey("auto_refresh_enabled")
         val AUTO_REFRESH_INTERVAL_HOURS = intPreferencesKey("auto_refresh_interval_hours")
+        val AUTO_REFRESH_INTERVAL_MINUTES = intPreferencesKey("auto_refresh_interval_minutes")
+        val PLAYLIST_AUTO_REFRESH_JSON = stringPreferencesKey("playlist_auto_refresh_json")
         val LAST_AUTO_REFRESH_AT = longPreferencesKey("last_auto_refresh_at")
         val PARENTAL_LOCKED_CATEGORIES = stringSetPreferencesKey("parental_locked_categories")
+        val HOME_SHORTCUTS_ENABLED = booleanPreferencesKey("home_shortcuts_enabled")
     }
 
-    private fun readFrom(p: Preferences): UserSettings = UserSettings(
-        activeProfileId = p[Keys.ACTIVE_PROFILE_ID] ?: "default",
-        activePlaylistId = p[Keys.ACTIVE_PLAYLIST_ID] ?: "",
-        tvModeOverride = TvModeOverride.fromKey(p[Keys.TV_MODE_OVERRIDE]),
-        tvLayoutMode = TvLayoutMode.fromKey(p[Keys.TV_LAYOUT_MODE]),
-        bufferProfile = BufferProfile.fromKey(p[Keys.BUFFER_PROFILE]),
-        preferredEngine = PreferredEngine.fromKey(p[Keys.PREFERRED_ENGINE]),
-        timeshiftMode = TimeshiftMode.fromKey(p[Keys.TIMESHIFT_MODE]),
-        aspectRatioMode = AspectRatioMode.fromKey(p[Keys.ASPECT_RATIO_MODE]),
-        openLastChannelOnStart = p[Keys.OPEN_LAST_CHANNEL] ?: false,
-        lastChannelPlaylistId = p[Keys.LAST_CHANNEL_PLAYLIST] ?: "",
-        lastChannelKind = p[Keys.LAST_CHANNEL_KIND] ?: "live",
-        lastChannelItemId = p[Keys.LAST_CHANNEL_ITEM] ?: "",
-        parentalEnabled = p[Keys.PARENTAL_ENABLED] ?: false,
-        parentalPinHash = p[Keys.PARENTAL_PIN_HASH] ?: "",
-        parentalBlockedKeywords = p[Keys.PARENTAL_KEYWORDS] ?: "adult,xxx,18+,erotic,porno",
-        sleepTimerMinutes = p[Keys.SLEEP_TIMER_MIN] ?: 0,
-        defaultUserAgent = p[Keys.DEFAULT_UA] ?: "KIZILKANPlayer/19.0 (Android)",
-        themeId = p[Keys.THEME_ID] ?: "netflix",
-        tvPreviewEnabled = p[Keys.TV_PREVIEW_ENABLED] ?: true,
-        onboardingCompleted = p[Keys.ONBOARDING_COMPLETED] ?: false,
-        coloredRemoteJson = p[Keys.COLORED_REMOTE_JSON] ?: "",
-        tvLastFocusKey = p[Keys.TV_LAST_FOCUS_KEY] ?: "",
-        googleDriveClientId = p[Keys.GOOGLE_DRIVE_CLIENT_ID] ?: "",
-        bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: true,
-        firebaseCodeSourceUrl = p[Keys.FIREBASE_CODE_SOURCE_URL]
-            ?.takeIf { it.isNotBlank() }
-            ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
-        playlistSortMode = p[Keys.PLAYLIST_SORT_MODE] ?: "manual",
-        playlistPinnedFirst = p[Keys.PLAYLIST_PINNED_FIRST] ?: true,
-        playlistPinnedIds = p[Keys.PLAYLIST_PINNED_IDS] ?: emptySet(),
-        playlistLocalMetaJson = p[Keys.PLAYLIST_LOCAL_META_JSON] ?: "{}",
-        playlistOrderMigratedV1 = p[Keys.PLAYLIST_ORDER_MIGRATED_V1] ?: false,
-        localMediaJson = p[Keys.LOCAL_MEDIA_JSON] ?: "[]",
-        backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false,
-        autoRefreshEnabled = p[Keys.AUTO_REFRESH_ENABLED] ?: false,
-        autoRefreshIntervalHours = (p[Keys.AUTO_REFRESH_INTERVAL_HOURS] ?: 24).coerceIn(6, 168),
-        lastAutoRefreshAt = p[Keys.LAST_AUTO_REFRESH_AT] ?: 0L,
-        parentalLockedCategories = p[Keys.PARENTAL_LOCKED_CATEGORIES] ?: emptySet()
-    )
+    private fun readFrom(p: Preferences): UserSettings {
+        val hours = (p[Keys.AUTO_REFRESH_INTERVAL_HOURS] ?: 24).coerceIn(1, 720)
+        val minutes = (p[Keys.AUTO_REFRESH_INTERVAL_MINUTES] ?: (hours * 60)).coerceIn(5, 43200)
+        return UserSettings(
+            activeProfileId = p[Keys.ACTIVE_PROFILE_ID] ?: "default",
+            activePlaylistId = p[Keys.ACTIVE_PLAYLIST_ID] ?: "",
+            tvModeOverride = TvModeOverride.fromKey(p[Keys.TV_MODE_OVERRIDE]),
+            tvLayoutMode = TvLayoutMode.fromKey(p[Keys.TV_LAYOUT_MODE]),
+            bufferProfile = BufferProfile.fromKey(p[Keys.BUFFER_PROFILE]),
+            fineBufferDelaySec = p[Keys.FINE_BUFFER_DELAY_SEC]?.toDoubleOrNull() ?: -1.0,
+            preferredEngine = PreferredEngine.fromKey(p[Keys.PREFERRED_ENGINE]),
+            timeshiftMode = TimeshiftMode.fromKey(p[Keys.TIMESHIFT_MODE]),
+            aspectRatioMode = AspectRatioMode.fromKey(p[Keys.ASPECT_RATIO_MODE]),
+            openLastChannelOnStart = p[Keys.OPEN_LAST_CHANNEL] ?: false,
+            lastChannelPlaylistId = p[Keys.LAST_CHANNEL_PLAYLIST] ?: "",
+            lastChannelKind = p[Keys.LAST_CHANNEL_KIND] ?: "live",
+            lastChannelItemId = p[Keys.LAST_CHANNEL_ITEM] ?: "",
+            parentalEnabled = p[Keys.PARENTAL_ENABLED] ?: false,
+            parentalPinHash = p[Keys.PARENTAL_PIN_HASH] ?: "",
+            parentalBlockedKeywords = p[Keys.PARENTAL_KEYWORDS] ?: "adult,xxx,18+,erotic,porno",
+            hideAdultEnabled = p[Keys.HIDE_ADULT_ENABLED] ?: false,
+            sleepTimerMinutes = p[Keys.SLEEP_TIMER_MIN] ?: 0,
+            defaultUserAgent = p[Keys.DEFAULT_UA] ?: "KIZILKANPlayer/19.0 (Android)",
+            themeId = p[Keys.THEME_ID] ?: "netflix",
+            tvPreviewEnabled = p[Keys.TV_PREVIEW_ENABLED] ?: true,
+            onboardingCompleted = p[Keys.ONBOARDING_COMPLETED] ?: false,
+            coloredRemoteJson = p[Keys.COLORED_REMOTE_JSON] ?: "",
+            tvLastFocusKey = p[Keys.TV_LAST_FOCUS_KEY] ?: "",
+            googleDriveClientId = p[Keys.GOOGLE_DRIVE_CLIENT_ID] ?: "",
+            bulkAccountAddEnabled = p[Keys.BULK_ACCOUNT_ADD_ENABLED] ?: true,
+            firebaseCodeSourceUrl = p[Keys.FIREBASE_CODE_SOURCE_URL]
+                ?.takeIf { it.isNotBlank() }
+                ?: com.example.data.iptv.FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+            playlistSortMode = p[Keys.PLAYLIST_SORT_MODE] ?: "manual",
+            playlistPinnedFirst = p[Keys.PLAYLIST_PINNED_FIRST] ?: true,
+            playlistPinnedIds = p[Keys.PLAYLIST_PINNED_IDS] ?: emptySet(),
+            playlistLocalMetaJson = p[Keys.PLAYLIST_LOCAL_META_JSON] ?: "{}",
+            playlistOrderMigratedV1 = p[Keys.PLAYLIST_ORDER_MIGRATED_V1] ?: false,
+            localMediaJson = p[Keys.LOCAL_MEDIA_JSON] ?: "[]",
+            backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false,
+            autoRefreshEnabled = p[Keys.AUTO_REFRESH_ENABLED] ?: false,
+            autoRefreshIntervalHours = hours,
+            autoRefreshIntervalMinutes = minutes,
+            playlistAutoRefreshJson = p[Keys.PLAYLIST_AUTO_REFRESH_JSON] ?: "{}",
+            lastAutoRefreshAt = p[Keys.LAST_AUTO_REFRESH_AT] ?: 0L,
+            parentalLockedCategories = p[Keys.PARENTAL_LOCKED_CATEGORIES] ?: emptySet(),
+            homeShortcutsEnabled = p[Keys.HOME_SHORTCUTS_ENABLED] ?: true
+        )
+    }
 
     val settingsFlow: Flow<UserSettings> = context.appPrefsDataStore.data.map { readFrom(it) }
 
@@ -276,6 +423,7 @@ class AppPreferences(private val context: Context) {
             p[Keys.TV_MODE_OVERRIDE] = next.tvModeOverride.key
             p[Keys.TV_LAYOUT_MODE] = next.tvLayoutMode.key
             p[Keys.BUFFER_PROFILE] = next.bufferProfile.key
+            p[Keys.FINE_BUFFER_DELAY_SEC] = next.fineBufferDelaySec.toString()
             p[Keys.PREFERRED_ENGINE] = next.preferredEngine.key
             p[Keys.TIMESHIFT_MODE] = next.timeshiftMode.key
             p[Keys.ASPECT_RATIO_MODE] = next.aspectRatioMode.key
@@ -286,6 +434,7 @@ class AppPreferences(private val context: Context) {
             p[Keys.PARENTAL_ENABLED] = next.parentalEnabled
             p[Keys.PARENTAL_PIN_HASH] = next.parentalPinHash
             p[Keys.PARENTAL_KEYWORDS] = next.parentalBlockedKeywords
+            p[Keys.HIDE_ADULT_ENABLED] = next.hideAdultEnabled
             p[Keys.SLEEP_TIMER_MIN] = next.sleepTimerMinutes
             p[Keys.DEFAULT_UA] = next.defaultUserAgent
             p[Keys.THEME_ID] = next.themeId
@@ -305,8 +454,11 @@ class AppPreferences(private val context: Context) {
             p[Keys.BACKGROUND_PLAYBACK_ENABLED] = next.backgroundPlaybackEnabled
             p[Keys.AUTO_REFRESH_ENABLED] = next.autoRefreshEnabled
             p[Keys.AUTO_REFRESH_INTERVAL_HOURS] = next.autoRefreshIntervalHours
+            p[Keys.AUTO_REFRESH_INTERVAL_MINUTES] = next.autoRefreshIntervalMinutes
+            p[Keys.PLAYLIST_AUTO_REFRESH_JSON] = next.playlistAutoRefreshJson
             p[Keys.LAST_AUTO_REFRESH_AT] = next.lastAutoRefreshAt
             p[Keys.PARENTAL_LOCKED_CATEGORIES] = next.parentalLockedCategories
+            p[Keys.HOME_SHORTCUTS_ENABLED] = next.homeShortcutsEnabled
         }
     }
 }

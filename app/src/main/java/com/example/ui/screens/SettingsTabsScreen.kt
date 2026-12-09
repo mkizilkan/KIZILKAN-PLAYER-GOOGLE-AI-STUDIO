@@ -109,7 +109,9 @@ import com.example.data.backup.GoogleDriveBackupClient
 import com.example.data.db.FlightEventEntity
 import com.example.data.db.ProfileEntity
 import com.example.data.iptv.FirebaseDnsDirectory
+import com.example.data.prefs.AutoRefreshIntervals
 import com.example.data.prefs.BufferProfile
+import com.example.data.prefs.BufferTuning
 import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
 import com.example.data.prefs.PreferredEngine
@@ -147,6 +149,7 @@ fun CategorizedSettingsScreen(
     isRefreshingAll: Boolean = false,
     refreshAllStatus: String = "",
     recordingsCount: Int = 0,
+    orphanedItemsCount: Int = 0,
     driveConnected: Boolean = false,
     driveBackups: List<DriveBackupFile> = emptyList(),
     isDriveBusy: Boolean = false,
@@ -155,6 +158,7 @@ fun CategorizedSettingsScreen(
     onSetTvMode: (TvModeOverride) -> Unit,
     onSetTvLayout: (TvLayoutMode) -> Unit,
     onSetBuffer: (BufferProfile) -> Unit,
+    onSetFineBufferDelay: (Double?) -> Unit = {},
     onSetEngine: (PreferredEngine) -> Unit,
     onSetTimeshift: (TimeshiftMode) -> Unit,
     onSetTvPreview: (Boolean) -> Unit,
@@ -162,12 +166,18 @@ fun CategorizedSettingsScreen(
     onSetColoredRemoteAction: (ColoredKey, ColoredRemoteAction) -> Unit = { _, _ -> },
     onSwitchProfile: (String) -> Unit,
     onCreateProfile: (String, Boolean) -> Unit,
+    onSignOutProfile: () -> Unit = {},
     onConfigureParental: (Boolean, String?, String) -> Unit,
+    onSetHideAdultEnabled: (Boolean) -> Unit = {},
     onToggleParentalLockedCategory: (String) -> Unit = {},
     onClearParentalLockedCategories: () -> Unit = {},
     onRefreshAllPlaylists: () -> Unit = {},
     onCancelRefreshAll: () -> Unit = {},
     onSetAutoRefresh: (Boolean, Int) -> Unit = { _, _ -> },
+    onSetAutoRefreshMinutes: (Boolean, Int) -> Unit = { _, _ -> },
+    onSetHomeShortcutsEnabled: (Boolean) -> Unit = {},
+    onRefreshOrphanedCount: () -> Unit = {},
+    onCleanOrphanedCatalogItems: () -> Unit = {},
     onExportBackup: suspend (String, BackupSelection) -> String,
     onRestoreBackup: suspend (String, String, BackupSelection) -> Unit,
     onDriveAuthorized: (String) -> Unit = {},
@@ -485,14 +495,14 @@ fun CategorizedSettingsScreen(
                                     SettingsSectionCard("Liste Güncelleme ve Otomatik Yenileme") {
                                         CleanSwitchRow(
                                             title = "Otomatik Liste Yenileme",
-                                            subtitle = "Uygulama açıldığında süresi dolan listeleri arka planda günceller.",
+                                            subtitle = "Uygulama açıkken veya açılışta süresi dolan listeleri otomatik yeniler.",
                                             checked = settings.autoRefreshEnabled,
-                                            onCheckedChange = { onSetAutoRefresh(it, settings.autoRefreshIntervalHours) },
+                                            onCheckedChange = { onSetAutoRefreshMinutes(it, settings.autoRefreshIntervalMinutes) },
                                             testTag = "settings_autorefresh_switch"
                                         )
                                         if (settings.autoRefreshEnabled) {
                                             Text(
-                                                "Yenileme Aralığı",
+                                                "Genel Yenileme Aralığı (${AutoRefreshIntervals.labelForMinutes(settings.autoRefreshIntervalMinutes)})",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = palette.textSecondary
                                             )
@@ -500,11 +510,11 @@ fun CategorizedSettingsScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                listOf(6, 12, 24, 48, 72).forEach { hours ->
+                                                AutoRefreshIntervals.GLOBAL_CHOICES_MIN.forEach { (mins, label) ->
                                                     FilterChip(
-                                                        selected = settings.autoRefreshIntervalHours == hours,
-                                                        onClick = { onSetAutoRefresh(true, hours) },
-                                                        label = { Text("$hours saat") },
+                                                        selected = settings.autoRefreshIntervalMinutes == mins,
+                                                        onClick = { onSetAutoRefreshMinutes(true, mins) },
+                                                        label = { Text(label) },
                                                         colors = FilterChipDefaults.filterChipColors(
                                                             selectedContainerColor = palette.primary,
                                                             selectedLabelColor = Color.White
@@ -606,6 +616,47 @@ fun CategorizedSettingsScreen(
                                         }
                                     }
                                 }
+
+                                // 4. Dynamic Launcher Shortcuts & Orphaned Catalog Maintenance (4b)
+                                item(key = "general_maintenance") {
+                                    SettingsSectionCard("Sistem Kısayolları ve Katalog Bakımı") {
+                                        CleanSwitchRow(
+                                            title = "Ana Ekran Uygulama Kısayolları",
+                                            subtitle = "Uygulama simgesine uzun basınca Arama, Favoriler ve EPG kısayollarını gösterir.",
+                                            checked = settings.homeShortcutsEnabled,
+                                            onCheckedChange = onSetHomeShortcutsEnabled,
+                                            testTag = "settings_home_shortcuts_switch"
+                                        )
+                                        HorizontalDivider(color = palette.border)
+                                        Text(
+                                            text = if (orphanedItemsCount > 0)
+                                                "Silinmiş listelere ait $orphanedItemsCount sahipsiz katalog kaydı tespit edildi."
+                                            else
+                                                "Veritabanında sahipsiz katalog kaydı bulunmuyor.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (orphanedItemsCount > 0) palette.warning else palette.textSecondary
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = onRefreshOrphanedCount,
+                                                modifier = Modifier.weight(1f).testTag("settings_scan_orphans_btn")
+                                            ) {
+                                                Text("Tara", maxLines = 1)
+                                            }
+                                            Button(
+                                                onClick = onCleanOrphanedCatalogItems,
+                                                enabled = orphanedItemsCount > 0,
+                                                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                                                modifier = Modifier.weight(1f).testTag("settings_clean_orphans_btn")
+                                            ) {
+                                                Text("Temizle ($orphanedItemsCount)", maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             SettingsTab.PLAYER -> {
@@ -637,9 +688,42 @@ fun CategorizedSettingsScreen(
                                         ) {
                                             BufferProfile.entries.forEach { buf ->
                                                 FilterChip(
-                                                    selected = settings.bufferProfile == buf,
-                                                    onClick = { onSetBuffer(buf) },
+                                                    selected = settings.bufferProfile == buf && settings.fineBufferDelaySec < 0.0,
+                                                    onClick = {
+                                                        onSetFineBufferDelay(null)
+                                                        onSetBuffer(buf)
+                                                    },
                                                     label = { Text(buf.label) },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = palette.primary,
+                                                        selectedLabelColor = Color.White
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "İnce Tampon Gecikmesi (Media3 + LibMPV)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textSecondary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            FilterChip(
+                                                selected = settings.fineBufferDelaySec < 0.0,
+                                                onClick = { onSetFineBufferDelay(null) },
+                                                label = { Text("Profil Varsayılanı") },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = palette.primary,
+                                                    selectedLabelColor = Color.White
+                                                )
+                                            )
+                                            BufferTuning.FINE_PRESETS_SEC.forEach { sec ->
+                                                FilterChip(
+                                                    selected = settings.fineBufferDelaySec == sec,
+                                                    onClick = { onSetFineBufferDelay(sec) },
+                                                    label = { Text(BufferTuning.formatSec(sec)) },
                                                     colors = FilterChipDefaults.filterChipColors(
                                                         selectedContainerColor = palette.primary,
                                                         selectedLabelColor = Color.White
@@ -797,6 +881,12 @@ fun CategorizedSettingsScreen(
                                             Spacer(Modifier.width(8.dp))
                                             Text("Profil Şifre ve Gelişmiş Yönetim")
                                         }
+                                        OutlinedButton(
+                                            onClick = onSignOutProfile,
+                                            modifier = Modifier.fillMaxWidth().testTag("settings_sign_out_profile")
+                                        ) {
+                                            Text("Profilden Çık (Kim İzliyor?)", color = palette.warning)
+                                        }
                                         HorizontalDivider(color = palette.border)
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -833,6 +923,14 @@ fun CategorizedSettingsScreen(
                                 // Parental Control + Category-Based Locking (A6)
                                 item(key = "profiles_parental") {
                                     SettingsSectionCard("Ebeveyn Kilidi ve Kategori Kısıtlama") {
+                                        CleanSwitchRow(
+                                            title = "+18 İçerikleri Gizle (Hızlı Filtre)",
+                                            subtitle = "Ebeveyn PIN'i olmadan yetişkin kategori ve içeriklerini anında gizler.",
+                                            checked = settings.hideAdultEnabled,
+                                            onCheckedChange = onSetHideAdultEnabled,
+                                            testTag = "settings_hide_adult_switch"
+                                        )
+                                        HorizontalDivider(color = palette.border)
                                         CleanSwitchRow(
                                             title = "Ebeveyn Kilidi Aktif",
                                             subtitle = "Anahtar kelimeler ve kilitli kategoriler PIN korumasına alınır.",

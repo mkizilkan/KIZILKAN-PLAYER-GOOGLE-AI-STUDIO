@@ -10,15 +10,18 @@ plugins {
 
 android {
   namespace = "com.example"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  compileSdk = 36
 
   defaultConfig {
     applicationId = "com.aistudio.kizilkanplayer.kzpltr"
     minSdk = 24
     targetSdk = 36
+    val appMajor = 1
+    val appMinor = 5
+    val appPatch = 0
     val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
-    versionCode = ciRun ?: 1
-    versionName = if (ciRun != null) "1.0.$ciRun" else "1.0-local"
+    versionCode = appMajor * 10000 + appMinor * 100 + appPatch
+    versionName = if (ciRun != null) "$appMajor.$appMinor.$appPatch.$ciRun" else "$appMajor.$appMinor.$appPatch"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -68,7 +71,11 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all { test ->
-        val localRoboDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        // E2: Force English JVM locale so Turkish lowercase ('I' -> 'ı') never breaks Conscrypt/Robolectric
+        test.systemProperty("user.language", "en")
+        test.systemProperty("user.country", "US")
+        val envRoboDir = System.getenv("ROBOLECTRIC_DEPS_DIR")?.takeIf { it.isNotBlank() }?.let { file(it) }
+        val localRoboDir = envRoboDir ?: file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
         if (localRoboDir.exists()) {
           test.systemProperty("robolectric.offline", "true")
           test.systemProperty("robolectric.dependency.dir", localRoboDir.absolutePath)

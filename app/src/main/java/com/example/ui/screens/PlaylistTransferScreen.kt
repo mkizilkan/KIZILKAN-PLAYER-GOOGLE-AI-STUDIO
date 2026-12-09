@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -92,6 +94,7 @@ private enum class TransferTab(val label: String) {
  * 2) Same Wi-Fi Send: Auto-discovered mDNS peers + manual IP:Port + push to peer OR host SEND QR for phone pull.
  * 3) Remote Internet: Google Drive AES-256-GCM Inbox + zero-account KZK1 / .kzlist encrypted share code.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistTransferScreen(
     playlists: List<PlaylistEntity>,
@@ -272,11 +275,12 @@ fun PlaylistTransferScreen(
             }
 
             // Tab selector row
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 TransferTab.entries.forEach { tab ->
                     FilterChip(

@@ -56,6 +56,16 @@ object PlaylistExpiry {
     fun formatDateTr(expMs: Long): String =
         SimpleDateFormat("dd.MM.yyyy", Locale.forLanguageTag("tr-TR")).format(Date(expMs))
 
+    fun remainingDaysLabel(raw: String?, now: Long = System.currentTimeMillis()): String {
+        val ms = parseMs(raw) ?: return if (isUnlimited(raw)) "Sınırsız" else ""
+        val days = remainingDays(ms, now)
+        return when {
+            days < 0 -> "Süresi doldu"
+            days == 0 -> "Bugün bitiyor"
+            else -> "$days gün kaldı"
+        }
+    }
+
     private fun saneYear(ms: Long): Boolean {
         val y = Calendar.getInstance().apply { timeInMillis = ms }.get(Calendar.YEAR)
         return y in 2000..2100

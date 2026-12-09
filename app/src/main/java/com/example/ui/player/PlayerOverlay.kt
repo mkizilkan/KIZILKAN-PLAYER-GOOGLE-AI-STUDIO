@@ -18,6 +18,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -103,6 +105,7 @@ import com.example.ui.tv.tvFocusSurface
 import com.google.android.gms.cast.framework.CastButtonFactory
 import kotlinx.coroutines.delay
 
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerOverlay(
@@ -392,7 +395,10 @@ fun PlayerOverlay(
                             color = palette.textSecondary
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         val altEngine = if (state.engine == ActiveEngine.MEDIA3) ActiveEngine.MPV else ActiveEngine.MEDIA3
                         Button(
                             onClick = { coordinator.switchToEngine(altEngine) },
@@ -785,7 +791,11 @@ fun PlayerOverlay(
                             item {
                                 Spacer(Modifier.height(8.dp))
                                 Text("ALTYAZI BOYUTU", style = MaterialTheme.typography.labelMedium, color = palette.primary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 6.dp)
+                                ) {
                                     com.example.player.SubtitleSizeScale.entries.forEach { sz ->
                                         OutlinedButton(onClick = { coordinator.setSubtitleSize(sz) }) {
                                             Text(sz.label, color = if (state.subtitleSize == sz) palette.primary else palette.textPrimary)
@@ -796,7 +806,11 @@ fun PlayerOverlay(
                             item {
                                 Spacer(Modifier.height(8.dp))
                                 Text("SES SENKRONU (${state.audioDelayMs} ms)", style = MaterialTheme.typography.labelMedium, color = palette.primary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 6.dp)
+                                ) {
                                     OutlinedButton(onClick = { coordinator.setAudioDelayMs(state.audioDelayMs - 50) }) { Text("-50ms") }
                                     OutlinedButton(onClick = { coordinator.setAudioDelayMs(0) }) { Text("0") }
                                     OutlinedButton(onClick = { coordinator.setAudioDelayMs(state.audioDelayMs + 50) }) { Text("+50ms") }
@@ -871,7 +885,10 @@ fun PlayerOverlay(
                 Surface(color = palette.surface, shape = RoundedCornerShape(16.dp)) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Uyku Zamanlayıcısı", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             listOf(0 to "Kapalı", 15 to "15 dk", 30 to "30 dk", 60 to "60 dk", 90 to "90 dk").forEach { (min, lbl) ->
                                 OutlinedButton(onClick = {
                                     onSetSleepTimer(min)

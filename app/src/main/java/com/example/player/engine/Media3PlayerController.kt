@@ -22,6 +22,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.net.HttpClients
 import com.example.data.prefs.BufferProfile
+import com.example.data.prefs.BufferTuning
+import com.example.data.prefs.ResolvedBufferConfig
 import com.example.player.TrackOption
 import com.example.service.BackgroundPlaybackBridge
 
@@ -40,21 +42,25 @@ class Media3PlayerController(
     private val callbacks: Media3Callbacks
 ) {
     private var exoPlayer: ExoPlayer? = null
-    private var currentProfile: BufferProfile = BufferProfile.FAST
+    private var currentBufferConfig: ResolvedBufferConfig = BufferTuning.resolve(BufferProfile.FAST, null)
     private var loadStartedAtMs: Long = 0L
     private var firstFrameReported = false
 
-    fun getOrCreatePlayer(profile: BufferProfile = currentProfile): ExoPlayer {
-        if (exoPlayer != null && profile == currentProfile) return exoPlayer!!
+    fun getOrCreatePlayer(
+        profile: BufferProfile = BufferProfile.FAST,
+        fineDelaySec: Double? = null
+    ): ExoPlayer {
+        val resolved = BufferTuning.resolve(profile, fineDelaySec)
+        if (exoPlayer != null && resolved == currentBufferConfig) return exoPlayer!!
         release()
-        currentProfile = profile
+        currentBufferConfig = resolved
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                profile.minBufferMs,
-                profile.maxBufferMs,
-                profile.playbackMs,
-                profile.rebufferMs
+                resolved.minBufferMs,
+                resolved.maxBufferMs,
+                resolved.playbackMs,
+                resolved.rebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -166,9 +172,10 @@ class Media3PlayerController(
         resumePositionMs: Long = 0L,
         localUri: Uri? = null,
         externalSubtitleUri: Uri? = null,
-        mediaTitle: String = ""
+        mediaTitle: String = "",
+        fineBufferDelaySec: Double? = null
     ) {
-        val player = getOrCreatePlayer(profile)
+        val player = getOrCreatePlayer(profile, fineBufferDelaySec)
         // Single upstream connection guarantee: stop prior media immediately
         player.stop()
         player.clearMediaItems()

@@ -1,5 +1,7 @@
 package com.example.ui.mobile
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -27,12 +29,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -49,7 +54,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -71,25 +76,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.data.db.CustomGroupEntity
 import com.example.data.db.LibraryStateEntity
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.iptv.NowNextEpg
 import com.example.data.iptv.RefreshDiffReport
+import com.example.data.prefs.ParentalPolicy
 import com.example.ui.player.CastRouteButtonView
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.viewmodel.AppSection
 import com.example.ui.viewmodel.CatalogUiState
 import com.example.ui.viewmodel.MainViewModel
 
+/**
+ * S5: Streamlined Mobile / Tablet Home Screen
+ * - Branded TopBar (Ay-Yıldız icon + glowing KIZILKAN, playlist pill, colored count badges, Cast/Multi-View/Refresh/EPG/Overflow)
+ * - Section tabs (Canlı TV / Filmler / Diziler) directly under header
+ * - 4 primary bottom tabs (Canlı TV / Arama / Favoriler / Ayarlar) with no floating FAB obstruction
+ */
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun MobileHomeScreen(
@@ -98,6 +115,7 @@ fun MobileHomeScreen(
     favorites: List<LibraryStateEntity>,
     recent: List<LibraryStateEntity>,
     customGroups: List<CustomGroupEntity> = emptyList(),
+    lockedCategories: Set<String> = emptySet(),
     onSelectSection: (AppSection) -> Unit,
     onSelectPlaylist: (String) -> Unit,
     onSelectCategory: (String) -> Unit,
@@ -113,8 +131,10 @@ fun MobileHomeScreen(
     onOpenLocalMedia: () -> Unit,
     onOpenPlaylistSelect: () -> Unit = {},
     onOpenDownloads: () -> Unit = {},
+    onOpenRecordings: () -> Unit = {},
     onOpenStats: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
+    onSignOutProfile: () -> Unit = {},
     onOpenMultiView: () -> Unit = {},
     onOpenCatchupArchive: () -> Unit = {},
     onOpenTransferHub: () -> Unit = {},
@@ -124,18 +144,13 @@ fun MobileHomeScreen(
     val palette = LocalKizilkanPalette.current
     val activePlaylist = playlists.firstOrNull { it.id == state.activePlaylistId }
     var playlistMenuExpanded by remember { mutableStateOf(false) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
 
     val favoriteKeySet = remember(favorites) {
         favorites.map { "${it.playlistId}|${it.kind}|${it.itemId}" }.toSet()
     }
 
-    val navItems = listOf(
-        Triple(AppSection.LIVE, "Canlı", Icons.Default.LiveTv),
-        Triple(AppSection.VOD, "Filmler", Icons.Default.Movie),
-        Triple(AppSection.SERIES, "Diziler", Icons.Default.Tv),
-        Triple(AppSection.FAVORITES, "Favori", Icons.Default.Favorite),
-        Triple(AppSection.RECENT, "Son", Icons.Default.History)
-    )
+    val isCatalogSection = state.selectedSection in listOf(AppSection.LIVE, AppSection.VOD, AppSection.SERIES)
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWide = maxWidth >= 600.dp
@@ -143,127 +158,250 @@ fun MobileHomeScreen(
         Scaffold(
             containerColor = palette.background,
             topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = palette.surface,
-                        titleContentColor = palette.textPrimary
-                    ),
-                    title = {
-                        Box {
-                            Column(
-                                modifier = Modifier
-                                    .clickable(enabled = playlists.isNotEmpty()) { playlistMenuExpanded = true }
-                                    .testTag("playlist_selector_button")
+                Column(modifier = Modifier.fillMaxWidth().background(palette.surface)) {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = palette.surface,
+                            titleContentColor = palette.textPrimary
+                        ),
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = activePlaylist?.name ?: "KIZILKAN Player",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                                    contentDescription = "KIZILKAN Logo",
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.primary.copy(alpha = 0.16f))
                                 )
-                                if (activePlaylist != null) {
+                                Column {
                                     Text(
-                                        text = "${activePlaylist.liveCount} Canlı • ${activePlaylist.vodCount} Film • ${activePlaylist.seriesCount} Dizi",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.textSecondary
-                                    )
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = playlistMenuExpanded,
-                                onDismissRequest = { playlistMenuExpanded = false }
-                            ) {
-                                playlists.forEach { pl ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "${pl.name} (${pl.source.uppercase()})",
-                                                fontWeight = if (pl.id == state.activePlaylistId) FontWeight.Bold else FontWeight.Normal
+                                        text = "KIZILKAN",
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Black,
+                                            letterSpacing = 1.2.sp,
+                                            shadow = Shadow(
+                                                color = palette.primary.copy(alpha = 0.65f),
+                                                offset = Offset(0f, 0f),
+                                                blurRadius = 10f
                                             )
-                                        },
-                                        onClick = {
-                                            playlistMenuExpanded = false
-                                            onSelectPlaylist(pl.id)
+                                        ),
+                                        color = palette.textPrimary,
+                                        maxLines = 1
+                                    )
+                                    Box {
+                                        Surface(
+                                            color = palette.surfaceElevated,
+                                            shape = RoundedCornerShape(999.dp),
+                                            border = BorderStroke(1.dp, palette.border),
+                                            modifier = Modifier
+                                                .clickable(enabled = playlists.isNotEmpty()) { playlistMenuExpanded = true }
+                                                .testTag("playlist_selector_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = activePlaylist?.name ?: "Liste Seçilmedi",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (playlists.isNotEmpty()) {
+                                                    Icon(
+                                                        Icons.Default.ArrowDropDown,
+                                                        contentDescription = null,
+                                                        tint = palette.textSecondary,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
                                         }
+                                        DropdownMenu(
+                                            expanded = playlistMenuExpanded,
+                                            onDismissRequest = { playlistMenuExpanded = false }
+                                        ) {
+                                            playlists.forEach { pl ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            "${pl.name} (${pl.source.uppercase()})",
+                                                            fontWeight = if (pl.id == state.activePlaylistId) FontWeight.Bold else FontWeight.Normal
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        playlistMenuExpanded = false
+                                                        onSelectPlaylist(pl.id)
+                                                    }
+                                                )
+                                            }
+                                            HorizontalDivider()
+                                            DropdownMenuItem(
+                                                text = { Text("Yeni Liste Ekle", color = palette.primary, fontWeight = FontWeight.Bold) },
+                                                onClick = { playlistMenuExpanded = false; onOpenAddPlaylist() }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Tüm Listeleri Yönet…") },
+                                                onClick = { playlistMenuExpanded = false; onOpenPlaylistSelect() }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        actions = {
+                            CastRouteButtonView(modifier = Modifier.size(44.dp))
+                            IconButton(onClick = onOpenMultiView, modifier = Modifier.testTag("mobile_multiview_button")) {
+                                Icon(Icons.Default.GridView, contentDescription = "Çoklu Ekran", tint = palette.textPrimary)
+                            }
+                            if (activePlaylist != null) {
+                                IconButton(onClick = onRefreshPlaylist, modifier = Modifier.testTag("mobile_refresh_button")) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Yenile", tint = palette.textPrimary)
+                                }
+                            }
+                            IconButton(onClick = onOpenEpgScreen, modifier = Modifier.testTag("mobile_epg_button")) {
+                                Icon(Icons.Default.CalendarMonth, contentDescription = "TV Rehberi", tint = palette.textPrimary)
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { moreMenuExpanded = true },
+                                    modifier = Modifier.testTag("mobile_more_menu_button")
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Daha fazla", tint = palette.textPrimary)
+                                }
+                                DropdownMenu(
+                                    expanded = moreMenuExpanded,
+                                    onDismissRequest = { moreMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Liste Ekle", color = palette.primary, fontWeight = FontWeight.Bold) },
+                                        onClick = { moreMenuExpanded = false; onOpenAddPlaylist() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Listelerim") },
+                                        onClick = { moreMenuExpanded = false; onOpenPlaylistSelect() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Yerel Medya") },
+                                        onClick = { moreMenuExpanded = false; onOpenLocalMedia() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("TV Arşivi (Catch-Up)") },
+                                        onClick = { moreMenuExpanded = false; onOpenCatchupArchive() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Telefon ↔ TV Aktarım (Wi-Fi / QR)") },
+                                        onClick = { moreMenuExpanded = false; onOpenTransferHub() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Çevrimdışı İndirmeler") },
+                                        onClick = { moreMenuExpanded = false; onOpenDownloads() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Kayıtlarım") },
+                                        onClick = { moreMenuExpanded = false; onOpenRecordings() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Son İzlenenler") },
+                                        onClick = { moreMenuExpanded = false; onSelectSection(AppSection.RECENT) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("İzleme İstatistikleri") },
+                                        onClick = { moreMenuExpanded = false; onOpenStats() }
+                                    )
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Profil Değiştir") },
+                                        onClick = { moreMenuExpanded = false; onOpenProfiles() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Profilden Çık", color = palette.danger) },
+                                        onClick = { moreMenuExpanded = false; onSignOutProfile() }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("4'lü Çoklu Ekran (Multi-View)", color = palette.primary) },
-                                    onClick = { playlistMenuExpanded = false; onOpenMultiView() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("TV Arşivi (Geriye Dönük İzle)") },
-                                    onClick = { playlistMenuExpanded = false; onOpenCatchupArchive() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Telefon ↔ TV Liste Aktarımı (Wi-Fi / QR)", color = palette.primary) },
-                                    onClick = { playlistMenuExpanded = false; onOpenTransferHub() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Tüm Listeleri Yönet…", color = palette.primary) },
-                                    onClick = { playlistMenuExpanded = false; onOpenPlaylistSelect() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Çevrimdışı İndirmeler") },
-                                    onClick = { playlistMenuExpanded = false; onOpenDownloads() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("İzleme İstatistikleri") },
-                                    onClick = { playlistMenuExpanded = false; onOpenStats() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Profil Değiştir") },
-                                    onClick = { playlistMenuExpanded = false; onOpenProfiles() }
-                                )
                             }
                         }
-                    },
-                    actions = {
-                        CastRouteButtonView(modifier = Modifier.size(44.dp))
-                        IconButton(onClick = onOpenSearch, modifier = Modifier.testTag("mobile_search_button")) {
-                            Icon(Icons.Default.Search, contentDescription = "Ara", tint = palette.textPrimary)
-                        }
-                        IconButton(onClick = onOpenEpgScreen, modifier = Modifier.testTag("mobile_epg_button")) {
-                            Icon(Icons.Default.CalendarMonth, contentDescription = "TV Rehberi", tint = palette.textPrimary)
-                        }
-                        IconButton(onClick = onOpenLocalMedia, modifier = Modifier.testTag("mobile_local_button")) {
-                            Icon(Icons.Default.Folder, contentDescription = "Yerel Medya", tint = palette.textPrimary)
-                        }
-                        if (activePlaylist != null) {
-                            IconButton(onClick = onRefreshPlaylist, modifier = Modifier.testTag("mobile_refresh_button")) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Yenile", tint = palette.textPrimary)
-                            }
-                        }
-                        IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("mobile_settings_button")) {
-                            Icon(Icons.Default.Settings, contentDescription = "Ayarlar", tint = palette.textPrimary)
+                    )
+
+                    // Colored content count badges + Section switcher tabs under header
+                    if (activePlaylist != null && isCatalogSection) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SectionCountPill(
+                                label = "Canlı",
+                                count = activePlaylist.liveCount,
+                                icon = Icons.Default.LiveTv,
+                                accent = Color(0xFF4CAF50),
+                                selected = state.selectedSection == AppSection.LIVE,
+                                onClick = { onSelectSection(AppSection.LIVE) },
+                                modifier = Modifier.weight(1f).testTag("nav_live")
+                            )
+                            SectionCountPill(
+                                label = "Filmler",
+                                count = activePlaylist.vodCount,
+                                icon = Icons.Default.Movie,
+                                accent = Color(0xFF42A5F5),
+                                selected = state.selectedSection == AppSection.VOD,
+                                onClick = { onSelectSection(AppSection.VOD) },
+                                modifier = Modifier.weight(1f).testTag("nav_vod")
+                            )
+                            SectionCountPill(
+                                label = "Diziler",
+                                count = activePlaylist.seriesCount,
+                                icon = Icons.Default.Tv,
+                                accent = Color(0xFFAB47BC),
+                                selected = state.selectedSection == AppSection.SERIES,
+                                onClick = { onSelectSection(AppSection.SERIES) },
+                                modifier = Modifier.weight(1f).testTag("nav_series")
+                            )
                         }
                     }
-                )
+                    HorizontalDivider(color = palette.border)
+                }
             },
             bottomBar = {
                 if (!isWide) {
                     NavigationBar(containerColor = palette.surface) {
-                        navItems.forEach { (section, label, icon) ->
-                            NavigationBarItem(
-                                selected = state.selectedSection == section,
-                                onClick = { onSelectSection(section) },
-                                icon = { Icon(icon, contentDescription = label) },
-                                label = { Text(label, maxLines = 1) },
-                                modifier = Modifier.testTag("nav_${section.key}")
-                            )
-                        }
+                        NavigationBarItem(
+                            selected = isCatalogSection,
+                            onClick = { if (!isCatalogSection) onSelectSection(AppSection.LIVE) },
+                            icon = { Icon(Icons.Default.LiveTv, contentDescription = "Canlı TV") },
+                            label = { Text("Canlı TV", maxLines = 1) },
+                            modifier = Modifier.testTag("bottom_nav_home")
+                        )
+                        NavigationBarItem(
+                            selected = state.isSearchOpen,
+                            onClick = onOpenSearch,
+                            icon = { Icon(Icons.Default.Search, contentDescription = "Arama") },
+                            label = { Text("Arama", maxLines = 1) },
+                            modifier = Modifier.testTag("mobile_search_button")
+                        )
+                        NavigationBarItem(
+                            selected = state.selectedSection == AppSection.FAVORITES,
+                            onClick = { onSelectSection(AppSection.FAVORITES) },
+                            icon = { Icon(Icons.Default.Favorite, contentDescription = "Favoriler") },
+                            label = { Text("Favoriler", maxLines = 1) },
+                            modifier = Modifier.testTag("nav_favorites")
+                        )
+                        NavigationBarItem(
+                            selected = false,
+                            onClick = onOpenSettings,
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "Ayarlar") },
+                            label = { Text("Ayarlar", maxLines = 1) },
+                            modifier = Modifier.testTag("mobile_settings_button")
+                        )
                     }
-                }
-            },
-            floatingActionButton = {
-                FloatingActionButton(
-                    onClick = onOpenAddPlaylist,
-                    containerColor = palette.primary,
-                    contentColor = Color.White,
-                    modifier = Modifier.testTag("fab_add_playlist")
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "Liste Ekle")
                 }
             }
         ) { innerPadding ->
@@ -274,14 +412,30 @@ fun MobileHomeScreen(
             ) {
                 if (isWide) {
                     NavigationRail(containerColor = palette.surface) {
-                        navItems.forEach { (section, label, icon) ->
-                            NavigationRailItem(
-                                selected = state.selectedSection == section,
-                                onClick = { onSelectSection(section) },
-                                icon = { Icon(icon, contentDescription = label) },
-                                label = { Text(label) }
-                            )
-                        }
+                        NavigationRailItem(
+                            selected = isCatalogSection,
+                            onClick = { if (!isCatalogSection) onSelectSection(AppSection.LIVE) },
+                            icon = { Icon(Icons.Default.LiveTv, contentDescription = "Canlı TV") },
+                            label = { Text("Canlı TV") }
+                        )
+                        NavigationRailItem(
+                            selected = state.isSearchOpen,
+                            onClick = onOpenSearch,
+                            icon = { Icon(Icons.Default.Search, contentDescription = "Arama") },
+                            label = { Text("Arama") }
+                        )
+                        NavigationRailItem(
+                            selected = state.selectedSection == AppSection.FAVORITES,
+                            onClick = { onSelectSection(AppSection.FAVORITES) },
+                            icon = { Icon(Icons.Default.Favorite, contentDescription = "Favoriler") },
+                            label = { Text("Favoriler") }
+                        )
+                        NavigationRailItem(
+                            selected = false,
+                            onClick = onOpenSettings,
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "Ayarlar") },
+                            label = { Text("Ayarlar") }
+                        )
                     }
                 }
 
@@ -308,6 +462,8 @@ fun MobileHomeScreen(
                                     CategoryChipRow(
                                         customGroups = customGroups,
                                         categories = state.categories.map { it.categoryName to it.count },
+                                        lockedCategories = lockedCategories,
+                                        sessionUnlockedCategories = state.sessionUnlockedCategories,
                                         selected = state.selectedCategory,
                                         onSelect = onSelectCategory
                                     )
@@ -342,6 +498,8 @@ fun MobileHomeScreen(
                                     CategoryChipRow(
                                         customGroups = customGroups,
                                         categories = state.categories.map { it.categoryName to it.count },
+                                        lockedCategories = lockedCategories,
+                                        sessionUnlockedCategories = state.sessionUnlockedCategories,
                                         selected = state.selectedCategory,
                                         onSelect = onSelectCategory
                                     )
@@ -386,6 +544,55 @@ fun MobileHomeScreen(
 }
 
 @Composable
+private fun SectionCountPill(
+    label: String,
+    count: Int,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalKizilkanPalette.current
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.22f) else palette.surfaceElevated,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (selected) accent else palette.border),
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = if (selected) accent else palette.textSecondary, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) palette.textPrimary else palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.width(4.dp))
+            Surface(
+                color = accent.copy(alpha = if (selected) 0.35f else 0.16f),
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = count.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyPlaylistHero(
     onOpenAddPlaylist: () -> Unit,
     onOpenLocalMedia: () -> Unit
@@ -423,7 +630,7 @@ private fun EmptyPlaylistHero(
         ) {
             Icon(Icons.Default.Add, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Playlist Ekle")
+            Text("Liste Ekle")
         }
         Spacer(Modifier.height(10.dp))
         Surface(
@@ -445,6 +652,8 @@ private fun EmptyPlaylistHero(
 private fun CategoryChipRow(
     customGroups: List<CustomGroupEntity>,
     categories: List<Pair<String, Int>>,
+    lockedCategories: Set<String>,
+    sessionUnlockedCategories: Set<String>,
     selected: String,
     onSelect: (String) -> Unit
 ) {
@@ -477,9 +686,20 @@ private fun CategoryChipRow(
             )
         }
         items(categories, key = { it.first }) { (name, count) ->
+            val isExplicitLocked = ParentalPolicy.isCategoryExplicitlyLocked(name, lockedCategories)
+            val isSessionOpen = isExplicitLocked && ParentalPolicy.isCategoryUnlockedInSession(name, sessionUnlockedCategories)
             FilterChip(
                 selected = selected == name,
                 onClick = { onSelect(name) },
+                leadingIcon = if (isExplicitLocked) {
+                    {
+                        Icon(
+                            imageVector = if (isSessionOpen) Icons.Default.LockOpen else Icons.Default.Lock,
+                            contentDescription = if (isSessionOpen) "Oturumda kilidi açık" else "Kilitli kategori",
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                } else null,
                 label = { Text("$name ($count)") },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = palette.primary,

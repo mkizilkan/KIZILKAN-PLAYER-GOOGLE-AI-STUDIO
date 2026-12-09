@@ -47,11 +47,65 @@ class LiveTimeshiftManager(private val context: Context) {
     @Volatile var localPlaylistUrl: String? = null
         private set
 
-    /** Optional hook invoked right after a completed TS segment closes (used by LiveStreamRecorder tee mode). */
+    /** Optional hook invoked right after a completed TS segment closes. */
     @Volatile var onSegmentClosed: ((File) -> Unit)? = null
+
+    private val teeLock = Any()
+    @Volatile private var teeOut: BufferedOutputStream? = null
+    @Volatile var teeError: String? = null
+        private set
 
     fun bufferedSeconds(): Int = (segments.size * targetDurationSec)
     fun isRunning(): Boolean = running.get()
+
+    /**
+     * H4 single-connection byte-level tee: starts mirroring every upstream byte into [file]
+     * only if the local timeshift relay is currently running. Returns false if relay is stopped.
+     */
+    fun startTee(file: File): Boolean {
+        if (!running.get()) return false
+        synchronized(teeLock) {
+            if (!running.get()) return false
+            stopTeeLocked()
+            teeError = null
+            return runCatching {
+                file.parentFile?.mkdirs()
+                teeOut = BufferedOutputStream(FileOutputStream(file, false), 64 * 1024)
+                true
+            }.onFailure { err ->
+                teeError = err.message ?: err::class.java.simpleName
+                teeOut = null
+            }.getOrDefault(false)
+        }
+    }
+
+    fun stopTee() {
+        synchronized(teeLock) {
+            stopTeeLocked()
+        }
+    }
+
+    private fun stopTeeLocked() {
+        runCatching {
+            teeOut?.flush()
+            teeOut?.close()
+        }
+        teeOut = null
+    }
+
+    private fun writeTee(buf: ByteArray, len: Int) {
+        if (teeOut == null) return
+        synchronized(teeLock) {
+            val t = teeOut ?: return
+            try {
+                t.write(buf, 0, len)
+            } catch (e: Exception) {
+                teeError = e.message ?: e::class.java.simpleName
+                runCatching { t.close() }
+                teeOut = null
+            }
+        }
+    }
 
     fun start(
         upstreamUrl: String,
@@ -110,6 +164,7 @@ class LiveTimeshiftManager(private val context: Context) {
                             if (read < 0) break
                             if (read > 0) {
                                 out.write(buf, 0, read)
+                                writeTee(buf, read)
                                 segBytes += read
                                 val elapsedMs = System.currentTimeMillis() - segStartedAt
                                 // Rotate segment every ~3 seconds (aligned to 188-byte TS packets when possible)
@@ -137,7 +192,11 @@ class LiveTimeshiftManager(private val context: Context) {
                         runCatching { out.close() }
                     }
                 }.onFailure { t ->
-                    if (running.get()) onError("Timeshift kesildi: ${t.message}")
+                    if (running.get()) {
+                        teeError = t.message ?: t::class.java.simpleName
+                        stopTee()
+                        onError("Timeshift kesildi: ${t.message}")
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -213,6 +272,7 @@ class LiveTimeshiftManager(private val context: Context) {
 
     fun stop() {
         running.set(false)
+        stopTee()
         localPlaylistUrl = null
         runCatching { activeCall?.cancel() }
         activeCall = null

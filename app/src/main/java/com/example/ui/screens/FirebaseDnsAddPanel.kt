@@ -32,6 +32,13 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import android.content.Intent
+import androidx.core.net.toUri
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Button
@@ -219,57 +226,100 @@ fun FirebasePanelDirectoryBox(
         if (selectedPanels.isNotEmpty()) {
             val singlePanel = selectedPanels.singleOrNull()
             val selectedUaCount = selectedPanels.count { it.userAgent.isNotBlank() }
+            val accentBorder = singlePanel?.themeColor?.let { parseHexColorOrNull(it) } ?: palette.primary
             Card(
                 colors = CardDefaults.cardColors(containerColor = palette.primarySoft),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, palette.primary)
+                border = BorderStroke(1.5.dp, accentBorder)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (singlePanel != null) singlePanel.effectiveTitle()
-                            else "${selectedPanels.size} Panel Seçili (Toplu Tarama)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            buildString {
-                                if (singlePanel != null) {
-                                    append(if (singlePanel.code.isNotBlank()) "Kod: ${singlePanel.code}" else "MasterIPTV (Kodsuz)")
-                                    append(" • $selectedTotalDns/${singlePanel.hosts.size} DNS seçili")
-                                    if (singlePanel.userAgent.isNotBlank()) append(" • Özel UA")
-                                } else {
-                                    append("${trFmt.format(selectedTotalDns)} benzersiz DNS taranacak")
-                                    if (selectedUaCount > 0) append(" • $selectedUaCount panel özel UA ile")
-                                }
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    if (singlePanel != null) {
-                        OutlinedButton(
-                            onClick = { dnsPickerPanel = singlePanel },
-                            modifier = Modifier.testTag("open_dns_picker_btn")
-                        ) {
-                            Icon(Icons.Default.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("DNS / Ölç")
+                Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (singlePanel != null && singlePanel.logoUrl.isNotBlank()) {
+                            AsyncImage(
+                                model = singlePanel.logoUrl,
+                                contentDescription = "${singlePanel.effectiveTitle()} logosu",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .padding(end = 4.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
                         }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onSelectPanels(emptyList(), null) },
-                            modifier = Modifier.testTag("firebase_selected_clear_btn")
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (singlePanel != null) singlePanel.effectiveTitle()
+                                else "${selectedPanels.size} Panel Seçili (Toplu Tarama)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                buildString {
+                                    if (singlePanel != null) {
+                                        append(if (singlePanel.code.isNotBlank()) "Kod: ${singlePanel.code}" else "MasterIPTV (Kodsuz)")
+                                        append(" • $selectedTotalDns/${singlePanel.hosts.size} DNS seçili")
+                                        if (singlePanel.userAgent.isNotBlank()) append(" • Özel UA")
+                                    } else {
+                                        append("${trFmt.format(selectedTotalDns)} benzersiz DNS taranacak")
+                                        if (selectedUaCount > 0) append(" • $selectedUaCount panel özel UA ile")
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (singlePanel != null) {
+                            OutlinedButton(
+                                onClick = { dnsPickerPanel = singlePanel },
+                                modifier = Modifier.testTag("open_dns_picker_btn")
+                            ) {
+                                Icon(Icons.Default.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("DNS / Ölç")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onSelectPanels(emptyList(), null) },
+                                modifier = Modifier.testTag("firebase_selected_clear_btn")
+                            ) {
+                                Text("Temizle")
+                            }
+                        }
+                    }
+                    // F5: Prominent red warning banner on selected closed or expired panel without blocking add
+                    if (singlePanel != null && (singlePanel.isClosed || singlePanel.isExpired)) {
+                        val reason = when {
+                            singlePanel.isClosed && singlePanel.isExpired -> "Bu panel kapalı (isClosed) ve süresi dolmuş görünüyor."
+                            singlePanel.isClosed -> "Bu panel rehberde kapalı (isClosed) olarak işaretli."
+                            else -> "Bu panelin süresi dolmuş görünüyor (${singlePanel.expireRaw})."
+                        }
+                        Surface(
+                            color = palette.danger.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.7f)),
+                            modifier = Modifier.fillMaxWidth().testTag("firebase_panel_warning_banner")
                         ) {
-                            Text("Temizle")
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = null, tint = palette.danger, modifier = Modifier.size(18.dp))
+                                Text(
+                                    "$reason Yine de eklemeyi veya doğrulamayı deneyebilirsiniz.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.danger,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -360,6 +410,16 @@ fun FirebasePanelDirectoryBox(
                                 checked = isChosen,
                                 onCheckedChange = { togglePanel() }
                             )
+                            if (panel.logoUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = panel.logoUrl,
+                                    contentDescription = "${panel.effectiveTitle()} logosu",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                )
+                            }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     panel.effectiveTitle(),
@@ -378,7 +438,13 @@ fun FirebasePanelDirectoryBox(
                                         append(" • ${panel.hosts.size} DNS")
                                         if (panel.expireRaw.isNotBlank()) {
                                             append(" • ")
-                                            append(if (panel.isUnlimitedExpire) "Sınırsız" else panel.expireRaw)
+                                            if (panel.isUnlimitedExpire) {
+                                                append("Sınırsız")
+                                            } else {
+                                                append(panel.expireRaw)
+                                                val rem = PlaylistExpiry.remainingDaysLabel(panel.expireRaw)
+                                                if (rem.isNotBlank()) append(" ($rem)")
+                                            }
                                         }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -486,22 +552,40 @@ private fun PanelInfoDetailDialog(
 ) {
     val palette = LocalKizilkanPalette.current
     val context = LocalContext.current
+    val accentColor = parseHexColorOrNull(panel.themeColor) ?: palette.border
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             color = palette.surface,
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, palette.border),
+            border = BorderStroke(1.5.dp, accentColor),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    panel.effectiveTitle(),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-                if (panel.displayName.isNotBlank() && panel.displayName != panel.panelName) {
-                    Text("Firebase Anahtarı: ${panel.panelName}", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (panel.logoUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = panel.logoUrl,
+                            contentDescription = "${panel.effectiveTitle()} logosu",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            panel.effectiveTitle(),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        if (panel.displayName.isNotBlank() && panel.displayName != panel.panelName) {
+                            Text("Firebase Anahtarı: ${panel.panelName}", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                        }
+                    }
                 }
                 HorizontalDivider(color = palette.border)
                 LazyColumn(
@@ -518,10 +602,12 @@ private fun PanelInfoDetailDialog(
                         PanelMetaRow("Toplam DNS", "${panel.hosts.size} adres" + (panel.hostsLimit?.let { " (Limit: $it)" } ?: ""))
                     }
                     item {
+                        val rem = PlaylistExpiry.remainingDaysLabel(panel.expireRaw)
                         val expLabel = when {
                             panel.isUnlimitedExpire -> "Sınırsız"
                             panel.expireRaw.isBlank() -> "Belirtilmemiş"
                             panel.isExpired -> "${panel.expireRaw} (Süresi Doldu)"
+                            rem.isNotBlank() -> "${panel.expireRaw} • $rem"
                             else -> "${panel.expireRaw} (Aktif)"
                         }
                         PanelMetaRow("Panel Süresi", expLabel, if (panel.isExpired) palette.danger else palette.textPrimary)
@@ -555,6 +641,7 @@ private fun PanelInfoDetailDialog(
                             Text("Panel Bağlantıları", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = palette.primary)
                         }
                         items(panel.links.entries.toList()) { (label, url) ->
+                            val safeOpenUrl = FirebaseDnsDirectory.sanitizeWebOrTgUrl(url)
                             Surface(
                                 color = palette.surfaceElevated,
                                 shape = RoundedCornerShape(8.dp),
@@ -563,12 +650,27 @@ private fun PanelInfoDetailDialog(
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Icon(Icons.Default.Link, contentDescription = null, tint = palette.primary, modifier = Modifier.size(16.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                                         Text(url, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (safeOpenUrl.isNotBlank()) {
+                                        IconButton(
+                                            onClick = {
+                                                runCatching {
+                                                    val intent = Intent(Intent.ACTION_VIEW, safeOpenUrl.toUri()).apply {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                    context.startActivity(intent)
+                                                }
+                                            },
+                                            modifier = Modifier.size(40.dp)
+                                        ) {
+                                            Icon(Icons.Default.OpenInNew, contentDescription = "$label bağlantısını aç", tint = palette.primary, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -589,6 +691,12 @@ private fun PanelInfoDetailDialog(
             }
         }
     }
+}
+
+private fun parseHexColorOrNull(hex: String): Color? {
+    val clean = FirebaseDnsDirectory.sanitizeHexColor(hex)
+    if (clean.isBlank()) return null
+    return runCatching { Color(android.graphics.Color.parseColor(clean)) }.getOrNull()
 }
 
 @Composable

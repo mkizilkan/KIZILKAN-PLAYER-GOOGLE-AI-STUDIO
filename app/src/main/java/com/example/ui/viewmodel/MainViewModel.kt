@@ -63,6 +63,7 @@ import com.example.data.iptv.SeriesDetail
 import com.example.data.iptv.SeriesEpisode
 import com.example.data.iptv.ServerCodeBinding
 import com.example.data.iptv.SingleDiscoveryMode
+import com.example.data.prefs.BufferTuning
 import com.example.data.iptv.StbAddMode
 import com.example.data.iptv.StbDiscoveryMatch
 import com.example.data.iptv.StreamHealthStatus
@@ -73,6 +74,7 @@ import com.example.data.iptv.XtreamDiscoveryMatch
 import com.example.data.net.HttpClients
 import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.AspectRatioMode
+import com.example.data.prefs.AutoRefreshIntervals
 import com.example.data.prefs.BufferProfile
 import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
@@ -187,7 +189,16 @@ data class CatalogUiState(
     val isRefreshingAll: Boolean = false,
     val refreshAllStatus: String = "",
     val recordings: List<RecordingEntry> = emptyList(),
-    val availableParentalCategories: List<String> = emptyList()
+    val availableParentalCategories: List<String> = emptyList(),
+    val sessionUnlockedCategories: Set<String> = emptySet(),
+    val orphanedItemsCount: Int = 0
+)
+
+data class DnsProbeInfo(
+    val host: String,
+    val ok: Boolean,
+    val latencyMs: Long,
+    val detail: String
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -291,6 +302,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPlayerOpen = MutableStateFlow(false)
     val isPlayerOpen: StateFlow<Boolean> = _isPlayerOpen.asStateFlow()
 
+    // S1/S2: Cold-start splash readiness & mandatory startup profile gate
+    private val _startupReady = MutableStateFlow(false)
+    val startupReady: StateFlow<Boolean> = _startupReady.asStateFlow()
+
+    private val _startupProfileGateActive = MutableStateFlow(true)
+    val startupProfileGateActive: StateFlow<Boolean> = _startupProfileGateActive.asStateFlow()
+
+    private val _isAppForeground = MutableStateFlow(true)
+
     private var driveAccessToken: String = ""
     private val activeImportJobs = ConcurrentHashMap<String, Job>()
     private val stalkerEnrichJobs = ConcurrentHashMap<String, Job>()
@@ -306,18 +326,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var playbackActiveCategory: String = ""
     private var localMediaHydrated = false
     private var orderBootstrapChecked = false
-    private var autoRefreshChecked = false
 
     init {
         KeepAlive.onTimeoutHook = { fgsType ->
             flightRecorder.log("service", "KEEPALIVE_TIMEOUT", "Android 15 FGS zaman aşımı (type=$fgsType)", "WARN")
         }
-        ensureDefaultProfile()
+        initializeStartupState()
         observeInitialSelection()
         hydrateLocalMediaFromPrefs()
         bootstrapPlaylistOrderOnce()
         loadRecordings()
-        checkAutoRefreshOnStartup()
+        refreshOrphanedCount()
+        startForegroundAutoRefreshLoop()
         viewModelScope.launch {
             settings.collect { st ->
                 playbackCoordinator.setBackgroundPlaybackEnabled(st.backgroundPlaybackEnabled)
@@ -328,30 +348,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun checkAutoRefreshOnStartup() {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (autoRefreshChecked) return@launch
-            autoRefreshChecked = true
-            delay(3_000L)
-            val st = prefs.settingsFlow.first()
-            if (!st.autoRefreshEnabled) return@launch
-            val intervalMs = st.autoRefreshIntervalHours.coerceIn(1, 168) * 3_600_000L
-            val now = System.currentTimeMillis()
-            if (now - st.lastAutoRefreshAt >= intervalMs) {
-                val all = db.playlistDao().getAll().filter { it.source != "m3u_file" }
-                if (all.isNotEmpty()) {
-                    refreshAllPlaylists()
-                }
-            }
-        }
-    }
-
-    private fun ensureDefaultProfile() {
+    private fun initializeStartupState() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val all = db.profileDao().getAll()
-                if (all.isEmpty()) {
+                val allProfiles = db.profileDao().getAll()
+                if (allProfiles.isEmpty()) {
                     db.profileDao().upsert(ProfileEntity(id = "default", name = "Ana Profil"))
+                }
+                val initialSettings = prefs.settingsFlow.first()
+                val initialPlaylists = db.playlistDao().getAll()
+                // Skip startup profile gate only when first-launch Welcome Wizard should show immediately
+                if (!initialSettings.onboardingCompleted && initialPlaylists.isEmpty()) {
+                    _startupProfileGateActive.value = false
                 }
             } catch (ise: IllegalStateException) {
                 // H3: Surface Room migration error gracefully without deleting user data
@@ -362,6 +370,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _catalogState.update {
                     it.copy(dbMigrationError = ise.message ?: "Veritabanı sürüm uyumsuzluğu algılandı.")
                 }
+                _startupProfileGateActive.value = false
+            } finally {
+                _startupReady.value = true
+            }
+        }
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        _isAppForeground.value = foreground
+    }
+
+    fun completeStartupProfileGate(profileId: String) {
+        switchProfile(profileId)
+        _startupProfileGateActive.value = false
+        tryOpenLastChannelIfEligible()
+    }
+
+    fun signOutToProfileGate() {
+        if (_isPlayerOpen.value) {
+            closePlayer()
+        }
+        _catalogState.update { it.copy(sessionUnlockedCategories = emptySet()) }
+        _startupProfileGateActive.value = true
+    }
+
+    private fun startForegroundAutoRefreshLoop() {
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(15_000L)
+            while (true) {
+                try {
+                    if (_isAppForeground.value && !_startupProfileGateActive.value && !_isPlayerOpen.value && refreshAllJob?.isActive != true) {
+                        val st = prefs.settingsFlow.first()
+                        val perMap = AutoRefreshIntervals.parsePerPlaylistMap(st.playlistAutoRefreshJson)
+                        val globalMinutes = if (st.autoRefreshEnabled) {
+                            if (st.autoRefreshIntervalMinutes > 0) st.autoRefreshIntervalMinutes
+                            else st.autoRefreshIntervalHours.coerceIn(1, 168) * 60
+                        } else {
+                            AutoRefreshIntervals.MODE_OFF
+                        }
+                        val now = System.currentTimeMillis()
+                        val candidates = db.playlistDao().getAll().filter { pl ->
+                            pl.source != "m3u_file" && run {
+                                val intervalMs = AutoRefreshIntervals.effectiveIntervalMs(
+                                    playlistId = pl.id,
+                                    globalEnabled = st.autoRefreshEnabled,
+                                    globalIntervalMinutes = globalMinutes,
+                                    perPlaylistMap = perMap
+                                ) ?: 0L
+                                intervalMs > 0L && (now - pl.lastUpdatedAt) >= intervalMs
+                            }
+                        }
+                        if (candidates.isNotEmpty()) {
+                            refreshSpecificPlaylistsSequentially(candidates)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort foreground check
+                }
+                delay(60_000L)
             }
         }
     }
@@ -394,13 +461,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _catalogState.update { it.copy(localFiles = valid) }
             if (dropped.isNotEmpty()) {
+                // H7: Hide revoked SAF URIs from UI without deleting persisted records from DataStore
                 flightRecorder.log(
                     category = "local_media",
                     eventName = "LOCAL_MEDIA_PERMISSION_LOST",
-                    message = "${dropped.size} yerel medya kaydının okuma izni kaldırılmış",
+                    message = "${dropped.size} yerel medya kaydının okuma izni geçici olarak bulunamadı (gizlendi)",
                     severity = "WARN"
                 )
-                prefs.update { it.copy(localMediaJson = encodeLocalMediaEntries(valid)) }
             }
         }
     }
@@ -450,15 +517,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _catalogState.update { it.copy(categories = emptyList(), items = emptyList()) }
                     }
                 }
-                if (!startupLastChannelTriggered && st.openLastChannelOnStart && st.lastChannelPlaylistId.isNotBlank() && st.lastChannelItemId.isNotBlank() && list.isNotEmpty()) {
-                    startupLastChannelTriggered = true
-                    launch(Dispatchers.IO) {
-                        val lastItem = db.mediaItemDao().getItem(st.lastChannelPlaylistId, st.lastChannelKind, st.lastChannelItemId)
-                        if (lastItem != null) {
-                            launch(Dispatchers.Main) { playMediaItem(lastItem) }
-                        }
-                    }
+                if (!_startupProfileGateActive.value && list.isNotEmpty()) {
+                    tryOpenLastChannelIfEligible()
                 }
+            }
+        }
+    }
+
+    /**
+     * S4: Only auto-opens the last channel AFTER the startup profile gate has been completed
+     * (so locked profile PIN is never bypassed).
+     */
+    private fun tryOpenLastChannelIfEligible() {
+        if (startupLastChannelTriggered || _startupProfileGateActive.value) return
+        val st = settings.value
+        val list = sortedPlaylists.value
+        if (!st.openLastChannelOnStart || st.lastChannelPlaylistId.isBlank() || st.lastChannelItemId.isBlank() || list.isEmpty()) {
+            return
+        }
+        startupLastChannelTriggered = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val lastItem = db.mediaItemDao().getItem(st.lastChannelPlaylistId, st.lastChannelKind, st.lastChannelItemId)
+            if (lastItem != null) {
+                launch(Dispatchers.Main) { playMediaItem(lastItem) }
             }
         }
     }
@@ -600,8 +681,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectCategory(categoryName: String) {
+        val st = settings.value
+        val unlocked = _catalogState.value.sessionUnlockedCategories
+        if (categoryName.isNotBlank() &&
+            !categoryName.startsWith(CUSTOM_GROUP_PREFIX) &&
+            ParentalPolicy.isCategoryExplicitlyLocked(categoryName, st.parentalLockedCategories) &&
+            !ParentalPolicy.isCategoryUnlockedInSession(categoryName, unlocked)
+        ) {
+            if (st.parentalPinHash.isNotBlank()) {
+                _catalogState.update {
+                    it.copy(pendingPinAction = { unlockLockedCategoryForSession(categoryName) })
+                }
+                return
+            } else {
+                unlockLockedCategoryForSession(categoryName)
+                return
+            }
+        }
         val plId = _catalogState.value.activePlaylistId
         _catalogState.update { it.copy(selectedCategory = categoryName) }
+        if (plId.isNotBlank()) {
+            loadItemsOnly(plId, kindForSection(_catalogState.value.selectedSection), categoryName)
+        }
+    }
+
+    fun unlockLockedCategoryForSession(categoryName: String) {
+        _catalogState.update { it.copy(sessionUnlockedCategories = it.sessionUnlockedCategories + categoryName, selectedCategory = categoryName) }
+        val plId = _catalogState.value.activePlaylistId
         if (plId.isNotBlank()) {
             loadItemsOnly(plId, kindForSection(_catalogState.value.selectedSection), categoryName)
         }
@@ -626,9 +732,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val cats = db.mediaItemDao().getCategories(playlistId, kind)
             val allPlaylistCategories = runCatching { db.mediaItemDao().getAllCategoryNames(playlistId) }.getOrDefault(emptyList())
             val st = settings.value
+            val unlocked = _catalogState.value.sessionUnlockedCategories
             val visibleCats = cats
                 .filterNot { hiddenCats.contains(it.categoryName) }
-                .filterNot { isCategoryParentallyBlocked(it.categoryName, st) }
+                .filterNot { cat ->
+                    // Keep explicitly locked categories visible (with lock badge) unless hidden by standalone +18 or keyword policy
+                    val explicitLocked = ParentalPolicy.isCategoryExplicitlyLocked(cat.categoryName, st.parentalLockedCategories)
+                    if (explicitLocked && !st.hideAdultEnabled) {
+                        false
+                    } else {
+                        isCategoryParentallyBlocked(cat.categoryName, st, unlocked)
+                    }
+                }
             val items = if (categoryName.isBlank()) {
                 db.mediaItemDao().getItems(playlistId, kind, limit = 500)
             } else {
@@ -636,7 +751,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val visibleItems = items
                 .filterNot { hiddenCats.contains(it.categoryName) || hiddenItems.contains("${it.kind}:${it.itemId}") }
-                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st, unlocked) }
                 .map { item -> renamedItems["${item.kind}:${item.itemId}"]?.let { custom -> item.copy(name = custom) } ?: item }
             val nowNext = if (kind == "live") {
                 catalogRepo.epgRepository.getNowNextMap(playlistId, visibleItems.take(150).map { it.epgChannelId.ifBlank { it.itemId } })
@@ -664,6 +779,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val renamedItems = overrides.filter { it.targetType == "item" && it.customName.isNotBlank() }.associate { it.targetKey to it.customName }
 
             val st = settings.value
+            val unlocked = _catalogState.value.sessionUnlockedCategories
             val items = when {
                 categoryName.startsWith(CUSTOM_GROUP_PREFIX) -> {
                     val gid = categoryName.removePrefix(CUSTOM_GROUP_PREFIX)
@@ -675,7 +791,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val visibleItems = items
                 .filterNot { hiddenCats.contains(it.categoryName) || hiddenItems.contains("${it.kind}:${it.itemId}") }
-                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st, unlocked) }
                 .map { item -> renamedItems["${item.kind}:${item.itemId}"]?.let { custom -> item.copy(name = custom) } ?: item }
             val nowNext = if (kind == "live") {
                 catalogRepo.epgRepository.getNowNextMap(playlistId, visibleItems.take(150).map { it.epgChannelId.ifBlank { it.itemId } })
@@ -703,8 +819,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             val st = settings.value
+            val unlocked = _catalogState.value.sessionUnlockedCategories
             val hits = db.mediaItemDao().globalSearch(normalized, limit = 150)
-                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st, unlocked) }
             _catalogState.update { it.copy(searchResults = hits) }
         }
     }
@@ -713,7 +830,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playMediaItem(item: MediaItemEntity, bypassParental: Boolean = false) {
         val st = settings.value
-        if (!bypassParental && isItemParentallyBlocked(item.name, item.categoryName, st)) {
+        val unlocked = _catalogState.value.sessionUnlockedCategories
+        if (!bypassParental && isItemParentallyBlocked(item.name, item.categoryName, st, unlocked)) {
             _catalogState.update {
                 it.copy(pendingPinAction = { playMediaItem(item, bypassParental = true) })
             }
@@ -865,7 +983,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             request = req,
             bufferProfile = st.bufferProfile,
             preferredEngine = st.preferredEngine,
-            timeshiftMode = st.timeshiftMode
+            timeshiftMode = st.timeshiftMode,
+            fineBufferDelaySec = st.fineBufferDelaySec
         )
 
         if (req.playlistId != "local") {
@@ -1044,17 +1163,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun launchTrackedImport(
         jobKey: String,
         keepAliveLabel: String,
+        useKeepAlive: Boolean = true,
         block: suspend CoroutineScope.() -> Unit
     ) {
         // Only cancel a prior job for the exact same playlist/target key — never kill unrelated imports or MAG enrichment!
         activeImportJobs[jobKey]?.cancel()
         val job = viewModelScope.launch {
-            KeepAlive.acquire(getApplication(), keepAliveLabel)
+            val keepAliveToken = if (useKeepAlive) KeepAlive.acquire(getApplication(), keepAliveLabel) else null
             _catalogState.update { it.copy(isImporting = true) }
             try {
                 block()
             } finally {
-                KeepAlive.release(getApplication())
+                keepAliveToken?.let { KeepAlive.release(it) }
                 activeImportJobs.remove(jobKey)
                 if (activeImportJobs.isEmpty()) {
                     _catalogState.update { it.copy(isImporting = false, importProgress = null) }
@@ -1067,11 +1187,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun launchStalkerEnrichment(playlistId: String, session: StalkerSession) {
         stalkerEnrichJobs[playlistId]?.cancel()
         val job = viewModelScope.launch(Dispatchers.IO) {
-            KeepAlive.acquire(getApplication(), "MAG film/dizi kataloğu yükleniyor…")
+            val keepAliveToken = KeepAlive.acquire(getApplication(), "MAG film/dizi kataloğu yükleniyor…")
             try {
                 catalogRepo.enrichStalkerVodAndSeries(playlistId, session)
             } finally {
-                KeepAlive.release(getApplication())
+                KeepAlive.release(keepAliveToken)
                 stalkerEnrichJobs.remove(playlistId)
             }
         }
@@ -1320,68 +1440,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Güncellenecek çevrimiçi liste bulunamadı.")
                 return@launch
             }
-            KeepAlive.acquire(getApplication(), "Tüm listeler güncelleniyor (${targets.size})…")
-            _catalogState.update { it.copy(isRefreshingAll = true, refreshAllStatus = "Başlatılıyor (0/${targets.size})…") }
-            var okCount = 0
-            var failCount = 0
-            try {
-                targets.forEachIndexed { idx, pl ->
-                    val stepLabel = "Güncelleniyor (${idx + 1}/${targets.size}): ${pl.name}"
-                    _catalogState.update { it.copy(refreshAllStatus = stepLabel) }
-                    KeepAlive.update(getApplication(), stepLabel)
-                    val backups = HttpClients.parseStringList(pl.backupHostsJson)
-                    val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
-                    val res = runCatching {
-                        when (pl.source) {
-                            "xtream" -> catalogRepo.addOrRefreshXtream(
+            refreshSpecificPlaylistsSequentially(targets, showSummaryToast = true)
+        }
+    }
+
+    private suspend fun refreshSpecificPlaylistsSequentially(
+        targets: List<PlaylistEntity>,
+        showSummaryToast: Boolean = false
+    ) {
+        val keepAliveToken = KeepAlive.acquire(getApplication(), "Listeler güncelleniyor (${targets.size})…")
+        _catalogState.update { it.copy(isRefreshingAll = true, refreshAllStatus = "Başlatılıyor (0/${targets.size})…") }
+        var okCount = 0
+        val failedNames = mutableListOf<String>()
+        try {
+            targets.forEachIndexed { idx, pl ->
+                val stepLabel = "Güncelleniyor (${idx + 1}/${targets.size}): ${pl.name}"
+                _catalogState.update { it.copy(refreshAllStatus = stepLabel) }
+                KeepAlive.update(keepAliveToken, stepLabel)
+                val backups = HttpClients.parseStringList(pl.backupHostsJson)
+                val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
+                val res = runCatching {
+                    when (pl.source) {
+                        "xtream" -> catalogRepo.addOrRefreshXtream(
+                            existingId = pl.id,
+                            name = pl.name,
+                            host = pl.url,
+                            username = pl.username,
+                            password = pl.password,
+                            backupHosts = backups,
+                            customHeaders = headers,
+                            epgUrl = pl.epgUrl,
+                            onProgress = {}
+                        )
+                        "m3u_url" -> catalogRepo.addOrRefreshM3uUrl(
+                            existingId = pl.id,
+                            name = pl.name,
+                            url = pl.url,
+                            backupHosts = backups,
+                            customHeaders = headers,
+                            epgUrl = pl.epgUrl,
+                            onProgress = {}
+                        )
+                        "stalker" -> {
+                            val (updatedPl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
                                 existingId = pl.id,
                                 name = pl.name,
-                                host = pl.url,
-                                username = pl.username,
-                                password = pl.password,
-                                backupHosts = backups,
-                                customHeaders = headers,
-                                epgUrl = pl.epgUrl,
+                                portal = pl.stalkerPortal,
+                                mac = pl.stalkerMac,
+                                profile = pl.stalkerProfile,
+                                backupPortals = backups,
                                 onProgress = {}
                             )
-                            "m3u_url" -> catalogRepo.addOrRefreshM3uUrl(
-                                existingId = pl.id,
-                                name = pl.name,
-                                url = pl.url,
-                                backupHosts = backups,
-                                customHeaders = headers,
-                                epgUrl = pl.epgUrl,
-                                onProgress = {}
-                            )
-                            "stalker" -> {
-                                val (updatedPl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
-                                    existingId = pl.id,
-                                    name = pl.name,
-                                    portal = pl.stalkerPortal,
-                                    mac = pl.stalkerMac,
-                                    profile = pl.stalkerProfile,
-                                    backupPortals = backups,
-                                    onProgress = {}
-                                )
-                                launchStalkerEnrichment(updatedPl.id, session)
-                            }
+                            launchStalkerEnrichment(updatedPl.id, session)
                         }
                     }
-                    if (res.isSuccess) okCount++ else failCount++
                 }
-                prefs.update { it.copy(lastAutoRefreshAt = System.currentTimeMillis()) }
-                val activeId = _catalogState.value.activePlaylistId
-                if (activeId.isNotBlank()) {
-                    loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
-                }
-                showToast(
-                    if (failCount == 0) "Tüm listeler güncellendi ($okCount/${targets.size})."
-                    else "$okCount liste güncellendi, $failCount liste hata verdi."
-                )
-            } finally {
-                KeepAlive.release(getApplication())
-                _catalogState.update { it.copy(isRefreshingAll = false, refreshAllStatus = "") }
+                if (res.isSuccess) okCount++ else failedNames.add(pl.name)
             }
+            prefs.update { it.copy(lastAutoRefreshAt = System.currentTimeMillis()) }
+            val activeId = _catalogState.value.activePlaylistId
+            if (activeId.isNotBlank()) {
+                loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+            }
+            if (showSummaryToast) {
+                val msg = if (failedNames.isEmpty()) {
+                    "Tüm listeler güncellendi ($okCount/${targets.size})."
+                } else {
+                    val sample = failedNames.take(3).joinToString(", ")
+                    val more = if (failedNames.size > 3) " (+${failedNames.size - 3})" else ""
+                    "$okCount liste güncellendi, ${failedNames.size} hata: $sample$more"
+                }
+                showToast(msg)
+            }
+        } finally {
+            KeepAlive.release(keepAliveToken)
+            _catalogState.update { it.copy(isRefreshingAll = false, refreshAllStatus = "") }
         }
     }
 
@@ -1394,9 +1527,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoRefresh(enabled: Boolean, intervalHours: Int) {
         val clamped = intervalHours.coerceIn(1, 168)
+        setAutoRefreshMinutes(enabled, clamped * 60)
+    }
+
+    fun setAutoRefreshMinutes(enabled: Boolean, intervalMinutes: Int) {
+        val clampedMin = intervalMinutes.coerceIn(5, 43_200)
+        val hours = (clampedMin / 60).coerceIn(1, 168)
         viewModelScope.launch {
-            prefs.update { it.copy(autoRefreshEnabled = enabled, autoRefreshIntervalHours = clamped) }
-            showToast(if (enabled) "Otomatik yenileme açık (her $clamped saatte bir)." else "Otomatik yenileme kapatıldı.")
+            prefs.update {
+                it.copy(
+                    autoRefreshEnabled = enabled,
+                    autoRefreshIntervalHours = hours,
+                    autoRefreshIntervalMinutes = clampedMin
+                )
+            }
+            val label = AutoRefreshIntervals.labelForMinutes(clampedMin)
+            showToast(if (enabled) "Otomatik yenileme açık ($label)." else "Otomatik yenileme kapatıldı.")
+        }
+    }
+
+    fun setPlaylistAutoRefreshMinutes(playlistId: String, modeMinutes: Int) {
+        viewModelScope.launch {
+            prefs.update { st ->
+                val map = AutoRefreshIntervals.parsePerPlaylistMap(st.playlistAutoRefreshJson).toMutableMap()
+                if (modeMinutes == AutoRefreshIntervals.MODE_GLOBAL) {
+                    map.remove(playlistId)
+                } else {
+                    map[playlistId] = modeMinutes
+                }
+                st.copy(playlistAutoRefreshJson = AutoRefreshIntervals.encodePerPlaylistMap(map))
+            }
+        }
+    }
+
+    fun refreshOrphanedCount() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = runCatching { db.mediaItemDao().countOrphanedItems() }.getOrDefault(0)
+            _catalogState.update { it.copy(orphanedItemsCount = count) }
+        }
+    }
+
+    fun cleanOrphanedCatalogItems() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = runCatching { db.mediaItemDao().deleteOrphanedItems() }.getOrDefault(0)
+            val remaining = runCatching { db.mediaItemDao().countOrphanedItems() }.getOrDefault(0)
+            _catalogState.update { it.copy(orphanedItemsCount = remaining) }
+            showToast(
+                if (deleted > 0) "$deleted sahipsiz katalog kaydı temizlendi."
+                else "Temizlenecek sahipsiz katalog kaydı yok."
+            )
         }
     }
 
@@ -1450,12 +1629,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val auth = XtreamClient.authenticate(pl.url, pl.username, pl.password, headers)
                         val ms = System.currentTimeMillis() - start
                         val status = auth.status.ifBlank { "Active" }
+                        // Persist refreshed live account metadata into DB
+                        db.playlistDao().upsert(
+                            pl.copy(
+                                status = status,
+                                expDate = auth.expDate.ifBlank { pl.expDate },
+                                createdAtRaw = auth.createdAt.ifBlank { pl.createdAtRaw },
+                                maxConnections = auth.maxConnections.coerceAtLeast(1),
+                                activeConnections = auth.activeConnections.coerceAtLeast(0),
+                                lastUpdatedAt = System.currentTimeMillis()
+                            )
+                        )
                         true to "Bağlantı başarılı (${ms} ms) • Durum: $status • Aktif: ${auth.activeConnections}/${auth.maxConnections}"
                     }
                     "stalker" -> {
                         val session = StalkerClient.handshake(pl.stalkerPortal, pl.stalkerMac, pl.stalkerProfile.ifBlank { "MAG254" })
                         val ms = System.currentTimeMillis() - start
-                        true to "MAG el sıkışma başarılı (${ms} ms) • Durum: ${session.accountStatus.ifBlank { "Aktif" }}"
+                        val status = session.accountStatus.ifBlank { "Active" }
+                        db.playlistDao().upsert(
+                            pl.copy(
+                                status = status,
+                                expDate = session.expDate.ifBlank { pl.expDate },
+                                createdAtRaw = session.createdAt.ifBlank { pl.createdAtRaw },
+                                lastUpdatedAt = System.currentTimeMillis()
+                            )
+                        )
+                        true to "MAG el sıkışma başarılı (${ms} ms) • Durum: $status"
                     }
                     "m3u_url" -> {
                         val req = okhttp3.Request.Builder()
@@ -1477,6 +1676,153 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrElse { err ->
                 val ms = System.currentTimeMillis() - start
                 false to "Bağlantı başarısız (${ms} ms): ${err.message ?: "Yanıt yok"}"
+            }
+        }
+
+    /**
+     * 4b Account Diagnostics: Probes primary + all backup DNS hosts and returns per-host latency.
+     */
+    suspend fun testAllPlaylistDns(pl: PlaylistEntity): List<DnsProbeInfo> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val primary = if (pl.source == "stalker") pl.stalkerPortal else pl.url
+            val backups = HttpClients.parseStringList(pl.backupHostsJson)
+            val allHosts = (listOf(primary) + backups)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+            val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
+            allHosts.map { host ->
+                val started = System.currentTimeMillis()
+                runCatching {
+                    val req = okhttp3.Request.Builder()
+                        .url(HttpClients.normalizeBaseUrl(host))
+                        .header("User-Agent", headers["User-Agent"] ?: HttpClients.DEFAULT_UA)
+                        .head()
+                        .build()
+                    HttpClients.apiClient.newCall(req).execute().use { resp ->
+                        val ms = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                        val ok = resp.code in 200..499 && resp.code != 429
+                        DnsProbeInfo(host, ok, ms, "HTTP ${resp.code} (${ms} ms)")
+                    }
+                }.getOrElse { err ->
+                    val ms = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    DnsProbeInfo(host, false, ms, err.message?.take(48) ?: "Erişilemedi")
+                }
+            }
+        }
+
+    /**
+     * 4b Account Diagnostics: Promotes [newPrimary] to primary host while moving the previous
+     * primary into `backupHostsJson` — NEVER deletes any DNS address.
+     */
+    suspend fun promotePlaylistDns(pl: PlaylistEntity, newPrimary: String): Boolean =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val cleanNew = newPrimary.trim()
+            if (cleanNew.isBlank()) return@withContext false
+            val oldPrimary = (if (pl.source == "stalker") pl.stalkerPortal else pl.url).trim()
+            if (oldPrimary.equals(cleanNew, ignoreCase = true)) return@withContext true
+            val existingBackups = HttpClients.parseStringList(pl.backupHostsJson)
+            val updatedBackups = (listOf(oldPrimary) + existingBackups)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(cleanNew, ignoreCase = true) }
+                .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+            val backupsJson = updatedBackups.joinToString(",", "[", "]") { SimpleJson.quote(it) }
+            val updated = if (pl.source == "stalker") {
+                pl.copy(stalkerPortal = cleanNew, backupHostsJson = backupsJson)
+            } else {
+                pl.copy(url = cleanNew, backupHostsJson = backupsJson)
+            }
+            db.playlistDao().upsert(updated)
+            true
+        }
+
+    /**
+     * 4b Account Diagnostics: Live MPEG-TS / HLS video stream verification.
+     * Blocked while player is open to strictly obey the single upstream connection rule.
+     */
+    suspend fun testPlaylistVideoStream(pl: PlaylistEntity): Pair<Boolean, String> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (_isPlayerOpen.value) {
+                return@withContext false to "Tek bağlantı kuralı: Oynatıcı açıkken video testi çalıştırılamaz."
+            }
+            if (pl.source == "stalker") {
+                return@withContext false to "MAG/Stalker portallarında tek kullanımlık play_token nedeniyle video testi yerine bağlantı testi kullanın."
+            }
+            val sample = db.mediaItemDao().getItems(pl.id, "live", limit = 1).firstOrNull()
+                ?: return@withContext false to "Bu listede test edilecek canlı kanal bulunamadı."
+            val headers = HttpClients.parseHeadersMap(pl.customHeadersJson) + HttpClients.parseHeadersMap(sample.customHeadersJson)
+            val started = System.currentTimeMillis()
+            runCatching {
+                val reqBuilder = okhttp3.Request.Builder()
+                    .url(sample.streamUrl)
+                    .header("User-Agent", headers["User-Agent"] ?: HttpClients.DEFAULT_UA)
+                headers.forEach { (k, v) -> if (!k.equals("User-Agent", true)) reqBuilder.header(k, v) }
+                HttpClients.mediaClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val ttfb = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    if (!resp.isSuccessful) {
+                        return@withContext false to "Video akışı HTTP ${resp.code} döndürdü (${ttfb} ms)"
+                    }
+                    val buf = ByteArray(2048)
+                    val read = resp.body?.byteStream()?.use { it.read(buf) } ?: 0
+                    val prefix = if (read > 0) String(buf, 0, read, Charsets.ISO_8859_1) else ""
+                    val isTs = read >= 189 && buf[0] == 0x47.toByte() && buf[188] == 0x47.toByte()
+                    val isSingleSyncTs = read > 0 && buf[0] == 0x47.toByte()
+                    val isHls = prefix.trimStart().startsWith("#EXTM3U")
+                    when {
+                        isTs -> true to "Canlı MPEG-TS akışı doğrulandı (0x47 senkron, ${ttfb} ms) • ${sample.name}"
+                        isHls -> true to "Canlı HLS (#EXTM3U) akışı doğrulandı (${ttfb} ms) • ${sample.name}"
+                        isSingleSyncTs -> true to "MPEG-TS başlığı algılandı (${ttfb} ms) • ${sample.name}"
+                        read > 0 -> false to "Akış yanıt verdi ancak MPEG-TS/HLS başlığı bulunamadı (${read} bayt, ${ttfb} ms)"
+                        else -> false to "Akış gövdesi boş döndü (${ttfb} ms)"
+                    }
+                }
+            }.getOrElse { err ->
+                false to "Video testi başarısız: ${err.message ?: "Zaman aşımı"}"
+            }
+        }
+
+    /**
+     * 4b Account Diagnostics: Measures Xtream TTFB and throughput (Mbps) via catalog API.
+     */
+    suspend fun testPlaylistSpeed(pl: PlaylistEntity): Pair<Boolean, String> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            if (pl.source != "xtream") {
+                return@withContext false to "Hız testi (TTFB + Mbps) yalnızca Xtream hesapları için desteklenir."
+            }
+            val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
+            val base = HttpClients.normalizeBaseUrl(pl.url)
+            val u = java.net.URLEncoder.encode(pl.username, "UTF-8")
+            val p = java.net.URLEncoder.encode(pl.password, "UTF-8")
+            val url = "$base/player_api.php?username=$u&password=$p&action=get_live_streams"
+            val started = System.currentTimeMillis()
+            runCatching {
+                val req = okhttp3.Request.Builder()
+                    .url(url)
+                    .header("User-Agent", headers["User-Agent"] ?: HttpClients.DEFAULT_UA)
+                    .get()
+                    .build()
+                HttpClients.apiClient.newCall(req).execute().use { resp ->
+                    val ttfb = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    if (!resp.isSuccessful) {
+                        return@withContext false to "Hız testi başarısız: HTTP ${resp.code} (${ttfb} ms)"
+                    }
+                    val input = resp.body?.byteStream() ?: return@withContext false to "Boş yanıt gövdesi"
+                    val buf = ByteArray(16 * 1024)
+                    var totalBytes = 0L
+                    val maxSampleBytes = 1024L * 1024L // 1 MB cap
+                    val dlStart = System.currentTimeMillis()
+                    while (totalBytes < maxSampleBytes) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        totalBytes += r
+                    }
+                    val dlMs = (System.currentTimeMillis() - dlStart).coerceAtLeast(1L)
+                    val mbps = (totalBytes * 8.0) / (dlMs * 1000.0)
+                    val mbpsText = String.format(java.util.Locale.US, "%.2f", mbps)
+                    true to "TTFB: ${ttfb} ms • Hız: $mbpsText Mbps (${totalBytes / 1024} KB örnek)"
+                }
+            }.getOrElse { err ->
+                false to "Hız testi başarısız: ${err.message ?: "Yanıt yok"}"
             }
         }
 
@@ -1757,14 +2103,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshEpg() {
         val pl = playlists.value.firstOrNull { it.id == _catalogState.value.activePlaylistId } ?: return
         viewModelScope.launch {
-            KeepAlive.acquire(getApplication(), "EPG rehberi güncelleniyor…")
+            val keepAliveToken = KeepAlive.acquire(getApplication(), "EPG rehberi güncelleniyor…")
             try {
                 showToast("EPG rehberi indiriliyor…")
                 val count = runCatching { catalogRepo.epgRepository.refreshXmltv(pl) }.getOrDefault(0)
                 showToast(if (count > 0) "EPG güncellendi ($count program)" else "EPG kaynağı bulunamadı veya boş")
                 loadCategoriesAndItems(pl.id, _catalogState.value.selectedSection, _catalogState.value.selectedCategory)
             } finally {
-                KeepAlive.release(getApplication())
+                KeepAlive.release(keepAliveToken)
             }
         }
     }
@@ -1784,7 +2130,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val entry = LocalMediaEntry(uri, name, mimeType)
         var nextList: List<LocalMediaEntry> = emptyList()
         _catalogState.update { st ->
-            nextList = (listOf(entry) + st.localFiles).distinctBy { it.uri }
+            nextList = (listOf(entry) + st.localFiles).distinctBy { it.uri }.take(500)
             st.copy(localFiles = nextList)
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1810,7 +2156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Yerel medya listeden kaldırıldı")
     }
 
-    private fun encodeLocalMediaEntries(entries: List<LocalMediaEntry>): String {
+    internal fun encodeLocalMediaEntries(entries: List<LocalMediaEntry>): String {
         val sb = StringBuilder("[")
         entries.forEachIndexed { idx, e ->
             if (idx > 0) sb.append(',')
@@ -1822,7 +2168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return sb.toString()
     }
 
-    private fun decodeLocalMediaEntries(raw: String?): List<LocalMediaEntry> {
+    internal fun decodeLocalMediaEntries(raw: String?): List<LocalMediaEntry> {
         val trimmed = raw?.trim().orEmpty()
         if (!trimmed.startsWith("[")) return emptyList()
         val arr = SimpleJson.parse(trimmed) as? List<*> ?: return emptyList()
@@ -1934,7 +2280,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTvModeOverride(mode: TvModeOverride) { viewModelScope.launch { prefs.update { it.copy(tvModeOverride = mode) } } }
     fun setTvLayout(layout: TvLayoutMode) { viewModelScope.launch { prefs.update { it.copy(tvLayoutMode = layout) } } }
-    fun setBufferProfile(profile: BufferProfile) { viewModelScope.launch { prefs.update { it.copy(bufferProfile = profile) } } }
+    fun setBufferProfile(profile: BufferProfile) { viewModelScope.launch { prefs.update { it.copy(bufferProfile = profile, fineBufferDelaySec = -1.0) } } }
+    fun setFineBufferDelay(delaySec: Double?) {
+        viewModelScope.launch {
+            prefs.update { it.copy(fineBufferDelaySec = delaySec ?: -1.0) }
+            showToast(
+                if (delaySec == null || delaySec < 0.0) "Ön yükleme profil varsayılanına döndürüldü."
+                else "İnce tampon gecikmesi: ${BufferTuning.formatSec(delaySec)}"
+            )
+        }
+    }
+    fun setHideAdultEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefs.update { it.copy(hideAdultEnabled = enabled) }
+            val activeId = _catalogState.value.activePlaylistId
+            if (activeId.isNotBlank()) {
+                loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+            }
+            showToast(if (enabled) "+18 içerikler gizlendi." else "+18 filtresi kapatıldı.")
+        }
+    }
+    fun setHomeShortcutsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefs.update { it.copy(homeShortcutsEnabled = enabled) }
+            ShortcutHelper.syncDynamicLauncherShortcuts(getApplication(), enabled)
+            showToast(if (enabled) "Ana ekran kısayolları etkinleştirildi." else "Ana ekran kısayolları kaldırıldı.")
+        }
+    }
     fun setPreferredEngine(engine: PreferredEngine) { viewModelScope.launch { prefs.update { it.copy(preferredEngine = engine) } } }
     fun setTimeshiftMode(mode: TimeshiftMode) { viewModelScope.launch { prefs.update { it.copy(timeshiftMode = mode) } } }
     fun setTvPreviewEnabled(enabled: Boolean) { viewModelScope.launch { prefs.update { it.copy(tvPreviewEnabled = enabled) } } }
@@ -1988,6 +2360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearParentalLockedCategories() {
         viewModelScope.launch {
             prefs.update { it.copy(parentalLockedCategories = emptySet()) }
+            _catalogState.update { it.copy(sessionUnlockedCategories = emptySet()) }
             val activeId = _catalogState.value.activePlaylistId
             if (activeId.isNotBlank()) {
                 loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
@@ -1996,9 +2369,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun verifyParentalPin(pin: String): Boolean {
+    /**
+     * 4a-1: Pure verification helper for HiddenManagerScreen (never passes plaintext PIN to UI).
+     */
+    fun verifyParentalPinRaw(pin: String): Boolean {
         val stored = settings.value.parentalPinHash
-        val ok = stored.isBlank() || sha256(pin) == stored
+        return stored.isBlank() || sha256(pin.trim()) == stored
+    }
+
+    fun verifyParentalPin(pin: String): Boolean {
+        val ok = verifyParentalPinRaw(pin)
         if (ok) {
             val action = _catalogState.value.pendingPinAction
             _catalogState.update { it.copy(pendingPinAction = null) }
@@ -2051,21 +2431,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun libraryKey(playlistId: String, kind: String, itemId: String): String =
         "${settings.value.activeProfileId}|$playlistId|$kind|$itemId"
 
-    private fun isCategoryParentallyBlocked(categoryName: String, st: UserSettings): Boolean =
+    private fun isCategoryParentallyBlocked(
+        categoryName: String,
+        st: UserSettings,
+        sessionUnlocked: Set<String> = _catalogState.value.sessionUnlockedCategories
+    ): Boolean =
         ParentalPolicy.isCategoryBlocked(
             categoryName = categoryName,
             parentalEnabled = st.parentalEnabled,
             blockedKeywordsRaw = st.parentalBlockedKeywords,
-            lockedCategories = st.parentalLockedCategories
+            lockedCategories = st.parentalLockedCategories,
+            hideAdultEnabled = st.hideAdultEnabled,
+            sessionUnlockedCategories = sessionUnlocked
         )
 
-    private fun isItemParentallyBlocked(itemName: String, categoryName: String, st: UserSettings): Boolean =
+    private fun isItemParentallyBlocked(
+        itemName: String,
+        categoryName: String,
+        st: UserSettings,
+        sessionUnlocked: Set<String> = _catalogState.value.sessionUnlockedCategories
+    ): Boolean =
         ParentalPolicy.isItemBlocked(
             itemName = itemName,
             categoryName = categoryName,
             parentalEnabled = st.parentalEnabled,
             blockedKeywordsRaw = st.parentalBlockedKeywords,
-            lockedCategories = st.parentalLockedCategories
+            lockedCategories = st.parentalLockedCategories,
+            hideAdultEnabled = st.hideAdultEnabled,
+            sessionUnlockedCategories = sessionUnlocked
         )
 
     // --- Phase 3: Custom Groups, Channel Menu, Multi-View, Catch-up Archive, Welcome, Colored Remote, Google Drive ---
@@ -2331,7 +2724,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            KeepAlive.acquire(getApplication(), "Google Drive yedeği yükleniyor…")
+            val keepAliveToken = KeepAlive.acquire(getApplication(), "Google Drive yedeği yükleniyor…")
             _catalogState.update { it.copy(isDriveBusy = true) }
             try {
                 runCatching {
@@ -2351,7 +2744,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Drive yükleme hatası: ${err.message}")
                 }
             } finally {
-                KeepAlive.release(getApplication())
+                KeepAlive.release(keepAliveToken)
             }
         }
     }
@@ -2367,7 +2760,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            KeepAlive.acquire(getApplication(), "Google Drive yedeği geri yükleniyor…")
+            val keepAliveToken = KeepAlive.acquire(getApplication(), "Google Drive yedeği geri yükleniyor…")
             _catalogState.update { it.copy(isDriveBusy = true) }
             try {
                 runCatching {
@@ -2380,7 +2773,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Drive geri yükleme hatası: ${err.message}")
                 }
             } finally {
-                KeepAlive.release(getApplication())
+                KeepAlive.release(keepAliveToken)
             }
         }
     }
@@ -3032,7 +3425,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSelectedBulkMagResults(items: List<MagBulkResultItem>, onDone: () -> Unit = {}) {
         if (items.isEmpty()) return
-        launchTrackedImport("bulk_mag_import", "Seçili ${items.size} MAG hesabı ekleniyor…") {
+        // Strict constraint: NEVER wrap bulk scan/import in KeepAliveService
+        launchTrackedImport("bulk_mag_import", "Seçili ${items.size} MAG hesabı ekleniyor…", useKeepAlive = false) {
             var added = 0
             _catalogState.update { it.copy(importProgress = ImportProgress("Seçili MAG hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
             for ((idx, item) in items.withIndex()) {
@@ -3102,7 +3496,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSelectedBulkXtreamResults(items: List<XtreamBulkResultItem>, onDone: () -> Unit = {}) {
         if (items.isEmpty()) return
-        launchTrackedImport("bulk_xtream_import", "Seçili ${items.size} Xtream hesabı ekleniyor…") {
+        // Strict constraint: NEVER wrap bulk scan/import in KeepAliveService
+        launchTrackedImport("bulk_xtream_import", "Seçili ${items.size} Xtream hesabı ekleniyor…", useKeepAlive = false) {
             var added = 0
             _catalogState.update { it.copy(importProgress = ImportProgress("Seçili Xtream hesapları ekleniyor (0/${items.size})…", 0, 5, 0)) }
             for ((idx, item) in items.withIndex()) {

@@ -218,6 +218,33 @@ class LiveStreamRecorder(
         flightRecorder.log("recorder", "REC_START_TEE", "Tek bağlantılı Timeshift kaydı başladı: ${file.name}")
     }
 
+    /**
+     * H4 single-connection byte-level tee recording directly from [LiveTimeshiftManager]'s
+     * active upstream read loop. Returns false if timeshift relay is not running or cannot open file.
+     */
+    fun startTimeshiftByteTeeRecording(
+        channelTitle: String,
+        timeshift: LiveTimeshiftManager
+    ): Boolean {
+        stop()
+        val file = buildOutputFile(channelTitle)
+        if (!timeshift.startTee(file)) {
+            val err = timeshift.teeError ?: "Timeshift akışı hazır değil."
+            _state.update { it.copy(isRecording = false, error = "Kayıt başlatılamadı: $err") }
+            flightRecorder.log("recorder", "REC_TEE_START_FAIL", err, "WARN")
+            return false
+        }
+        teeStopHook = { timeshift.stopTee() }
+        _state.value = RecordingState(
+            isRecording = true,
+            elapsedSeconds = 0,
+            activeFilePath = file.absolutePath
+        )
+        startTimer(file, errorMonitor = { timeshift.teeError })
+        flightRecorder.log("recorder", "REC_START_BYTE_TEE", "Tek bağlantılı byte-tee kaydı başladı: ${file.name}")
+        return true
+    }
+
     fun startDirectRecording(
         channelTitle: String,
         streamUrl: String,
@@ -269,12 +296,30 @@ class LiveStreamRecorder(
         }
     }
 
-    private fun startTimer(file: File) {
+    private fun startTimer(
+        file: File,
+        errorMonitor: (() -> String?)? = null
+    ) {
         timerJob?.cancel()
         timerJob = scope.launch {
             var secs = 0
             while (isActive && _state.value.isRecording) {
                 delay(1000L)
+                val teeErr = errorMonitor?.invoke()
+                if (!teeErr.isNullOrBlank()) {
+                    teeStopHook?.invoke()
+                    teeStopHook = null
+                    flightRecorder.log("recorder", "REC_TEE_ABORTED", "Timeshift tee kesildi: $teeErr", "WARN")
+                    _state.update {
+                        it.copy(
+                            isRecording = false,
+                            activeFilePath = "",
+                            lastSavedPath = file.absolutePath,
+                            error = "Kayıt durduruldu: $teeErr"
+                        )
+                    }
+                    break
+                }
                 secs++
                 val size = if (file.exists()) file.length() else _state.value.bytesWritten
                 _state.update { it.copy(elapsedSeconds = secs, bytesWritten = size) }

@@ -158,6 +158,12 @@ interface MediaItemDao {
     @Query("SELECT COUNT(*) FROM media_items WHERE playlistId = :playlistId")
     suspend fun countForPlaylist(playlistId: String): Int
 
+    @Query("SELECT COUNT(*) FROM media_items WHERE playlistId NOT IN (SELECT id FROM playlists)")
+    suspend fun countOrphanedItems(): Int
+
+    @Query("DELETE FROM media_items WHERE playlistId NOT IN (SELECT id FROM playlists)")
+    suspend fun deleteOrphanedItems(): Int
+
     @Query("SELECT kind || ':' || itemId FROM media_items WHERE playlistId = :playlistId")
     suspend fun getAllKeysForPlaylist(playlistId: String): List<String>
 

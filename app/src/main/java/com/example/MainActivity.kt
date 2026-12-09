@@ -16,8 +16,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,11 +28,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
@@ -50,16 +52,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.example.data.db.DatabaseGate
+import com.example.data.db.DatabaseGateState
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.PlaylistEntity
+import com.example.data.prefs.AutoRefreshIntervals
 import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
 import com.example.data.prefs.TvLayoutMode
@@ -121,7 +131,20 @@ enum class ActiveModalRoute {
 }
 
 class MainActivity : AppCompatActivity() {
-    private val viewModel: MainViewModel by viewModels()
+    private var mainViewModelRef: MainViewModel? = null
+    private var pendingShortcutIntent by mutableStateOf<Intent?>(null)
+    private var pendingShortcutRoute by mutableStateOf<ActiveModalRoute?>(null)
+
+    private fun resolveViewModel(): MainViewModel {
+        mainViewModelRef?.let { return it }
+        return ViewModelProvider(this)[MainViewModel::class.java].also { vm ->
+            mainViewModelRef = vm
+            pendingShortcutIntent?.let {
+                pendingShortcutIntent = null
+                dispatchShortcutToViewModel(vm, it)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -131,29 +154,99 @@ class MainActivity : AppCompatActivity() {
         )
 
         val hardwareIsTv = detectTvDevice(this)
-        handleShortcutIntent(intent)
+        val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        pendingShortcutIntent = intent
 
         setContent {
-            KizilkanAppRoot(
-                viewModel = viewModel,
-                hardwareIsTv = hardwareIsTv,
-                onEnterPiP = { enterAppPiP() },
-                onUpdatePiPAutoEnter = { autoEnter -> updatePiPParams(autoEnter) }
-            )
+            val scope = rememberCoroutineScope()
+            var dbGateState by remember {
+                mutableStateOf<DatabaseGateState>(
+                    if (isRobolectric) DatabaseGate.verifySync(applicationContext) else DatabaseGateState.Checking
+                )
+            }
+
+            if (!isRobolectric) {
+                LaunchedEffect(Unit) {
+                    if (dbGateState is DatabaseGateState.Checking) {
+                        dbGateState = DatabaseGate.verify(applicationContext)
+                    }
+                }
+            }
+
+            when (val gate = dbGateState) {
+                is DatabaseGateState.Checking -> {
+                    KizilkanTheme(themeId = "turkish_flag", isTvMode = hardwareIsTv) {
+                        KizilkanSplashScreen()
+                    }
+                }
+                is DatabaseGateState.Failed -> {
+                    KizilkanTheme(themeId = "turkish_flag", isTvMode = hardwareIsTv) {
+                        DatabaseRecoveryScreen(
+                            failed = gate,
+                            onRetry = {
+                                scope.launch {
+                                    dbGateState = DatabaseGateState.Checking
+                                    dbGateState = DatabaseGate.verify(applicationContext)
+                                }
+                            },
+                            onBackupOnly = {
+                                DatabaseGate.backupDatabaseFiles(applicationContext)
+                            },
+                            onBackupAndReset = {
+                                val res = DatabaseGate.backupAndReset(applicationContext)
+                                if (res.isSuccess) {
+                                    dbGateState = DatabaseGate.verify(applicationContext)
+                                }
+                                res
+                            },
+                            onCloseApp = { finishAffinity() }
+                        )
+                    }
+                }
+                is DatabaseGateState.Ready -> {
+                    val vm = remember { resolveViewModel() }
+                    KizilkanAppRoot(
+                        viewModel = vm,
+                        hardwareIsTv = hardwareIsTv,
+                        isRobolectric = isRobolectric,
+                        pendingShortcutRoute = pendingShortcutRoute,
+                        onConsumeShortcutRoute = { pendingShortcutRoute = null },
+                        onExitApp = { finishAffinity() },
+                        onEnterPiP = { enterAppPiP() },
+                        onUpdatePiPAutoEnter = { autoEnter -> updatePiPParams(autoEnter) }
+                    )
+                }
+            }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        mainViewModelRef?.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        mainViewModelRef?.setAppForeground(false)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleShortcutIntent(intent)
+        val vm = mainViewModelRef
+        if (vm != null) {
+            dispatchShortcutToViewModel(vm, intent)
+        } else {
+            pendingShortcutIntent = intent
+        }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        val vm = mainViewModelRef ?: return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
-            viewModel.isPlayerOpen.value &&
-            !viewModel.playbackState.value.isCasting &&
-            !viewModel.settings.value.backgroundPlaybackEnabled
+            vm.isPlayerOpen.value &&
+            !vm.playbackState.value.isCasting &&
+            !vm.settings.value.backgroundPlaybackEnabled
         ) {
             enterAppPiP()
         }
@@ -196,12 +289,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleShortcutIntent(intent: Intent?) {
+    private fun dispatchShortcutToViewModel(vm: MainViewModel, intent: Intent?) {
+        when (intent?.action) {
+            ShortcutHelper.ACTION_SHORTCUT_SEARCH -> {
+                vm.openSearch()
+                return
+            }
+            ShortcutHelper.ACTION_SHORTCUT_FAVORITES -> {
+                vm.selectSection(AppSection.FAVORITES)
+                return
+            }
+            ShortcutHelper.ACTION_SHORTCUT_EPG -> {
+                vm.selectSection(AppSection.LIVE)
+                pendingShortcutRoute = ActiveModalRoute.EPG
+                return
+            }
+        }
         val plId = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_PLAYLIST_ID).orEmpty()
         val kind = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_KIND).orEmpty()
         val itemId = intent?.getStringExtra(ShortcutHelper.EXTRA_SHORTCUT_ITEM_ID).orEmpty()
         if (plId.isNotBlank() && kind.isNotBlank() && itemId.isNotBlank()) {
-            viewModel.openShortcutChannel(plId, kind, itemId)
+            vm.openShortcutChannel(plId, kind, itemId)
         }
     }
 
@@ -222,9 +330,200 @@ class MainActivity : AppCompatActivity() {
 }
 
 @Composable
+private fun KizilkanSplashScreen() {
+    val palette = LocalKizilkanPalette.current
+    Surface(
+        color = palette.background,
+        modifier = Modifier.fillMaxSize().testTag("kizilkan_splash_screen")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                contentDescription = "KIZILKAN Player",
+                modifier = Modifier
+                    .size(80.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(palette.primary.copy(alpha = 0.16f))
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "KIZILKAN Player",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Black,
+                color = palette.textPrimary
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.primary
+            )
+            Spacer(Modifier.height(24.dp))
+            LinearProgressIndicator(
+                color = palette.primary,
+                trackColor = palette.surfaceElevated,
+                modifier = Modifier.fillMaxWidth(0.55f)
+            )
+        }
+    }
+}
+
+@Composable
+fun DatabaseRecoveryScreen(
+    failed: DatabaseGateState.Failed,
+    onRetry: () -> Unit,
+    onBackupOnly: suspend () -> Result<java.io.File>,
+    onBackupAndReset: suspend () -> Result<java.io.File>,
+    onCloseApp: () -> Unit
+) {
+    val palette = LocalKizilkanPalette.current
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+
+    Surface(
+        color = palette.background,
+        modifier = Modifier.fillMaxSize().testTag("db_gate_recovery_screen")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = failed.title,
+                style = MaterialTheme.typography.headlineMedium,
+                color = palette.danger,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "Kayıtlı listeleriniz, favorileriniz ve profilleriniz güvende tutulmak için veritabanı otomatik silinmedi.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textPrimary,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = failed.detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textSecondary,
+                textAlign = TextAlign.Center
+            )
+            if (statusText.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.primary,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = onRetry,
+                enabled = !busy,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+                modifier = Modifier.fillMaxWidth().testTag("db_gate_retry_btn")
+            ) {
+                Text("Tekrar Dene")
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        val res = onBackupOnly()
+                        statusText = res.fold(
+                            onSuccess = { dir -> "Yedek alındı: ${dir.absolutePath}" },
+                            onFailure = { err -> "Yedekleme hatası: ${err.message}" }
+                        )
+                        busy = false
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().testTag("db_gate_backup_btn")
+            ) {
+                Text("Yedekle")
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { showResetConfirm = true },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().testTag("db_gate_reset_btn")
+            ) {
+                Text("Yedekle ve Sıfırla", color = palette.warning)
+            }
+            Spacer(Modifier.height(8.dp))
+            TextButton(
+                onClick = onCloseApp,
+                enabled = !busy,
+                modifier = Modifier.testTag("db_gate_close_btn")
+            ) {
+                Text("Kapat", color = palette.textSecondary)
+            }
+        }
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            containerColor = palette.surface,
+            title = { Text("Yedekle ve Sıfırla", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Önce mevcut veritabanı dosyalarının doğrulanmış bir yedeği alınır. Yedekleme başarısız olursa hiçbir veri silinmez. Devam edilsin mi?",
+                    color = palette.textPrimary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetConfirm = false
+                        busy = true
+                        scope.launch {
+                            val res = onBackupAndReset()
+                            statusText = res.fold(
+                                onSuccess = { dir -> "Yedeklendi ve sıfırlandı: ${dir.absolutePath}" },
+                                onFailure = { err -> "İşlem durduruldu (veri silinmedi): ${err.message}" }
+                            )
+                            busy = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger)
+                ) {
+                    Text("Evet, Yedekle ve Sıfırla")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) { Text("İptal") }
+            }
+        )
+    }
+}
+
+@Composable
 private fun KizilkanAppRoot(
     viewModel: MainViewModel,
     hardwareIsTv: Boolean,
+    isRobolectric: Boolean,
+    pendingShortcutRoute: ActiveModalRoute?,
+    onConsumeShortcutRoute: () -> Unit,
+    onExitApp: () -> Unit,
     onEnterPiP: () -> Unit,
     onUpdatePiPAutoEnter: (Boolean) -> Unit
 ) {
@@ -248,6 +547,21 @@ private fun KizilkanAppRoot(
     val bulkXtreamState by viewModel.bulkXtreamState.collectAsStateWithLifecycle()
     val scanSessions by viewModel.scanSessions.collectAsStateWithLifecycle()
     val oneTimeRecoveryCodeNotice by viewModel.oneTimeRecoveryCodeNotice.collectAsStateWithLifecycle()
+    val startupReady by viewModel.startupReady.collectAsStateWithLifecycle()
+    val startupProfileGateActive by viewModel.startupProfileGateActive.collectAsStateWithLifecycle()
+
+    var splashMinElapsed by remember { mutableStateOf(isRobolectric) }
+    var splashMaxElapsed by remember { mutableStateOf(isRobolectric) }
+    if (!isRobolectric) {
+        LaunchedEffect(Unit) {
+            delay(900L)
+            splashMinElapsed = true
+        }
+        LaunchedEffect(Unit) {
+            delay(2500L)
+            splashMaxElapsed = true
+        }
+    }
 
     LaunchedEffect(isPlayerOpen, playbackState.isCasting, settings.backgroundPlaybackEnabled) {
         val shouldAutoEnter = isPlayerOpen && !playbackState.isCasting && !settings.backgroundPlaybackEnabled
@@ -261,12 +575,22 @@ private fun KizilkanAppRoot(
     }
 
     var activeRoute by remember { mutableStateOf(ActiveModalRoute.NONE) }
+    LaunchedEffect(pendingShortcutRoute) {
+        if (pendingShortcutRoute != null) {
+            activeRoute = pendingShortcutRoute
+            onConsumeShortcutRoute()
+        }
+    }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var actionSheetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var groupDialogItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(settings.homeShortcutsEnabled) {
+        ShortcutHelper.syncDynamicLauncherShortcuts(context, settings.homeShortcutsEnabled)
+    }
     var askedNotifPerm by remember { mutableStateOf(false) }
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -411,6 +735,7 @@ private fun KizilkanAppRoot(
                     favorites = favorites,
                     recent = recent,
                     customGroups = customGroups,
+                    lockedCategories = settings.parentalLockedCategories,
                     onSelectSection = viewModel::selectSection,
                     onSelectPlaylist = viewModel::selectPlaylist,
                     onSelectCategory = viewModel::selectCategory,
@@ -429,8 +754,13 @@ private fun KizilkanAppRoot(
                     onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
                     onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
                     onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
+                    onOpenRecordings = {
+                        viewModel.loadRecordings()
+                        activeRoute = ActiveModalRoute.RECORDINGS
+                    },
                     onOpenStats = { activeRoute = ActiveModalRoute.STATS },
                     onOpenProfiles = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
+                    onSignOutProfile = viewModel::signOutToProfileGate,
                     onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
                     onOpenCatchupArchive = { openCatchupFor(null) },
                     onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER },
@@ -440,9 +770,9 @@ private fun KizilkanAppRoot(
             }
 
             // First-Launch Welcome / Onboarding Wizard (shown automatically if no playlists & onboarding not yet done)
-            if (activeRoute == ActiveModalRoute.WELCOME_WIZARD ||
+            val showWelcomeWizard = activeRoute == ActiveModalRoute.WELCOME_WIZARD ||
                 (!settings.onboardingCompleted && playlists.isEmpty() && activeRoute == ActiveModalRoute.NONE)
-            ) {
+            if (showWelcomeWizard) {
                 WelcomeWizardScreen(
                     selectedThemeId = settings.themeId,
                     onSelectTheme = viewModel::setTheme,
@@ -454,6 +784,24 @@ private fun KizilkanAppRoot(
                         viewModel.skipWelcomeWizard()
                         activeRoute = ActiveModalRoute.NONE
                     }
+                )
+            }
+
+            // S2: Mandatory Startup Profile Gate ("Kim İzliyor?") when multiple profiles or a locked profile exists
+            if (!showWelcomeWizard && startupProfileGateActive && activeRoute == ActiveModalRoute.NONE) {
+                ProfileSelectScreen(
+                    profiles = profiles,
+                    activeProfileId = settings.activeProfileId,
+                    isStartupGate = true,
+                    onExitApp = onExitApp,
+                    onClose = {},
+                    onSelectProfile = viewModel::completeStartupProfileGate,
+                    onCreateProfile = viewModel::createProfile,
+                    onSetProfilePin = viewModel::setOrChangeProfilePin,
+                    onRemoveProfilePin = viewModel::removeProfilePin,
+                    onVerifyProfilePin = viewModel::verifyProfilePin,
+                    onVerifyProfileRecoveryCode = viewModel::verifyProfileRecoveryCode,
+                    onDeleteProfile = viewModel::deleteProfile
                 )
             }
 
@@ -573,15 +921,28 @@ private fun KizilkanAppRoot(
                             viewModel.refreshAllPlaylists()
                         },
                         onCancelRefreshAll = viewModel::cancelRefreshAll,
+                        isPlayerOpen = isPlayerOpen,
                         onTestConnection = viewModel::testPlaylistConnection,
+                        onTestAllDns = viewModel::testAllPlaylistDns,
+                        onPromoteDns = viewModel::promotePlaylistDns,
+                        onTestVideoStream = viewModel::testPlaylistVideoStream,
+                        onTestSpeed = viewModel::testPlaylistSpeed,
                         onShowMessage = viewModel::showToast
                     )
                 }
                 ActiveModalRoute.EDIT_PLAYLIST -> {
                     val target = editingPlaylist
                     if (target != null) {
+                        val perPlMode = remember(settings.playlistAutoRefreshJson, target.id) {
+                            AutoRefreshIntervals.parsePerPlaylistMap(settings.playlistAutoRefreshJson)[target.id]
+                                ?: AutoRefreshIntervals.MODE_GLOBAL
+                        }
                         EditPlaylistScreen(
                             playlist = target,
+                            playlistAutoRefreshMinutes = perPlMode,
+                            onSetPlaylistAutoRefreshMinutes = { mins ->
+                                viewModel.setPlaylistAutoRefreshMinutes(target.id, mins)
+                            },
                             onClose = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
                             onSave = { updated ->
                                 viewModel.savePlaylistEdits(updated)
@@ -596,7 +957,10 @@ private fun KizilkanAppRoot(
                     HiddenManagerScreen(
                         overrides = activeOverrides,
                         categories = catalogState.categories.map { it.categoryName },
-                        parentalPin = "",
+                        requirePin = settings.parentalPinHash.isNotBlank(),
+                        onVerifyPin = viewModel::verifyParentalPinRaw,
+                        lockedCategories = settings.parentalLockedCategories,
+                        onToggleCategoryLocked = viewModel::toggleParentalLockedCategory,
                         onClose = { activeRoute = ActiveModalRoute.SETTINGS },
                         onToggleCategoryHidden = viewModel::toggleCategoryHidden,
                         onRenameTarget = viewModel::renameOverride,
@@ -728,6 +1092,7 @@ private fun KizilkanAppRoot(
                         isRefreshingAll = catalogState.isRefreshingAll,
                         refreshAllStatus = catalogState.refreshAllStatus,
                         recordingsCount = catalogState.recordings.size,
+                        orphanedItemsCount = catalogState.orphanedItemsCount,
                         driveConnected = catalogState.driveConnected,
                         driveBackups = catalogState.driveBackups,
                         isDriveBusy = catalogState.isDriveBusy,
@@ -736,6 +1101,7 @@ private fun KizilkanAppRoot(
                         onSetTvMode = viewModel::setTvModeOverride,
                         onSetTvLayout = viewModel::setTvLayout,
                         onSetBuffer = viewModel::setBufferProfile,
+                        onSetFineBufferDelay = viewModel::setFineBufferDelay,
                         onSetEngine = viewModel::setPreferredEngine,
                         onSetTimeshift = viewModel::setTimeshiftMode,
                         onSetTvPreview = viewModel::setTvPreviewEnabled,
@@ -743,7 +1109,12 @@ private fun KizilkanAppRoot(
                         onSetColoredRemoteAction = viewModel::setColoredRemoteAction,
                         onSwitchProfile = viewModel::switchProfile,
                         onCreateProfile = viewModel::createProfile,
+                        onSignOutProfile = {
+                            activeRoute = ActiveModalRoute.NONE
+                            viewModel.signOutToProfileGate()
+                        },
                         onConfigureParental = viewModel::configureParental,
+                        onSetHideAdultEnabled = viewModel::setHideAdultEnabled,
                         onToggleParentalLockedCategory = viewModel::toggleParentalLockedCategory,
                         onClearParentalLockedCategories = viewModel::clearParentalLockedCategories,
                         onRefreshAllPlaylists = {
@@ -752,6 +1123,10 @@ private fun KizilkanAppRoot(
                         },
                         onCancelRefreshAll = viewModel::cancelRefreshAll,
                         onSetAutoRefresh = viewModel::setAutoRefresh,
+                        onSetAutoRefreshMinutes = viewModel::setAutoRefreshMinutes,
+                        onSetHomeShortcutsEnabled = viewModel::setHomeShortcutsEnabled,
+                        onRefreshOrphanedCount = viewModel::refreshOrphanedCount,
+                        onCleanOrphanedCatalogItems = viewModel::cleanOrphanedCatalogItems,
                         onExportBackup = viewModel::exportEncryptedBackup,
                         onRestoreBackup = { text, pass, sel -> viewModel.restoreEncryptedBackup(text, pass, sel) },
                         onDriveAuthorized = viewModel::onDriveAuthorized,
@@ -1041,6 +1416,12 @@ private fun KizilkanAppRoot(
                         }
                     }
                 }
+            }
+
+            // S1: Branded Splash overlay on real devices until initial settings/profile gate settles
+            val showSplash = !isRobolectric && (!splashMinElapsed || (!startupReady && !splashMaxElapsed))
+            if (showSplash) {
+                KizilkanSplashScreen()
             }
 
             SnackbarHost(

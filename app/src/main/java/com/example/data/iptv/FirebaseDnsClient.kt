@@ -236,6 +236,23 @@ object FirebaseDnsClient {
     }
 
     /**
+     * F4: Resolves hosts & custom UA by exact RTDB key first; if missing, scans Master/Servers.json
+     * for a normalized match on the SAME panel name only.
+     */
+    suspend fun resolvePanelRecordMetaNormalized(baseUrl: String, panelName: String): Pair<List<String>, String> {
+        val exact = runCatching { resolvePanelRecordMeta(baseUrl, panelName) }.getOrNull()
+        if (exact != null && exact.first.isNotEmpty()) return exact
+        val cleanBase = FirebaseDnsDirectory.trimBase(baseUrl).ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
+        val allServersJson = getJsonText("$cleanBase/Master/Servers.json")
+        val fallback = FirebaseDnsDirectory.findHostsByNormalizedName(allServersJson, panelName)
+        if (fallback.first.isEmpty()) throw IOException("Panel için geçerli DNS adresi bulunamadı.")
+        return fallback
+    }
+
+    suspend fun resolveHostsNormalized(baseUrl: String, panelName: String): List<String> =
+        resolvePanelRecordMetaNormalized(baseUrl, panelName).first
+
+    /**
      * Credential-free HTTP HEAD reachability & latency measurement for PanelDnsPicker.
      * Stops further probes immediately if WAF/Cloudflare challenge or rate limit is observed.
      */
@@ -728,19 +745,7 @@ object FirebaseDnsClient {
         val fetched = origins.map { origin ->
             async {
                 runCatching {
-                    val cleanBase = FirebaseDnsDirectory.trimBase(origin.baseUrl).ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
-                    val encoded = URLEncoder.encode(origin.panelName.trim(), "UTF-8").replace("+", "%20")
-                    val raw = getJsonText("$cleanBase/Master/Servers/$encoded.json")
-                    val obj = SimpleJson.parse(raw) as? Map<*, *> ?: return@runCatching emptyList<String>() to ""
-                    val hostsRaw = obj["Hosts"] ?: obj["hosts"]
-                    val values: List<String?> = when (hostsRaw) {
-                        is Map<*, *> -> hostsRaw.values.map { it as? String }
-                        is List<*> -> hostsRaw.map { it as? String }
-                        is String -> listOf(hostsRaw)
-                        else -> emptyList()
-                    }
-                    val ua = FirebaseDnsDirectory.extractRecordUserAgent(obj)
-                    FirebaseDnsDirectory.validPanelHosts(values) to ua
+                    resolvePanelRecordMetaNormalized(origin.baseUrl, origin.panelName)
                 }.getOrDefault(emptyList<String>() to "")
             }
         }.awaitAll()
@@ -756,8 +761,9 @@ object FirebaseDnsClient {
                 if (FirebaseDnsDirectory.panelNameKey(currentName) != FirebaseDnsDirectory.panelNameKey(binding.panelName)) {
                     throw IOException("Sunucu kodu artık farklı bir panele ($currentName) ait; güvenlik için otomatik geçiş yapılmadı.")
                 }
-                val hosts = runCatching { resolveHosts(binding.codeSource, currentName) }.getOrDefault(emptyList())
-                return@coroutineScope hosts to freshUa
+                val (hosts, ua) = runCatching { resolvePanelRecordMetaNormalized(binding.codeSource, currentName) }
+                    .getOrDefault(emptyList<String>() to "")
+                return@coroutineScope hosts to ua.ifBlank { freshUa }
             }
         }
         emptyList<String>() to freshUa

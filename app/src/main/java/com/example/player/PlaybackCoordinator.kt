@@ -50,6 +50,7 @@ class PlaybackCoordinator(
     val streamRecorder = LiveStreamRecorder(context, flightRecorder)
 
     private var currentBufferProfile: BufferProfile = BufferProfile.FAST
+    private var currentFineBufferDelaySec: Double? = null
     private var currentPreferredEngine: PreferredEngine = PreferredEngine.AUTO
     private var currentTimeshiftMode: TimeshiftMode = TimeshiftMode.ON_PAUSE
 
@@ -147,7 +148,8 @@ class PlaybackCoordinator(
                     request = req.copy(resumePositionMs = if (req.isLive) 0L else resumeMs),
                     bufferProfile = currentBufferProfile,
                     preferredEngine = currentPreferredEngine,
-                    timeshiftMode = currentTimeshiftMode
+                    timeshiftMode = currentTimeshiftMode,
+                    fineBufferDelaySec = currentFineBufferDelaySec
                 )
             }
         }
@@ -184,7 +186,8 @@ class PlaybackCoordinator(
                 isLive = req?.isLive ?: true,
                 bufferProfile = currentBufferProfile,
                 softwareDecode = st.softwareDecode,
-                resumeSec = (req?.resumePositionMs ?: 0L) / 1000.0
+                resumeSec = (req?.resumePositionMs ?: 0L) / 1000.0,
+                fineBufferDelaySec = currentFineBufferDelaySec
             )
             view.setAspectMode(st.aspectMode)
         }
@@ -239,11 +242,13 @@ class PlaybackCoordinator(
         request: PlaybackRequest,
         bufferProfile: BufferProfile,
         preferredEngine: PreferredEngine,
-        timeshiftMode: TimeshiftMode
+        timeshiftMode: TimeshiftMode,
+        fineBufferDelaySec: Double? = null
     ) {
         ensureCastInitialized()
         val gen = ++loadGeneration
         currentBufferProfile = bufferProfile
+        currentFineBufferDelaySec = fineBufferDelaySec
         currentPreferredEngine = preferredEngine
         currentTimeshiftMode = timeshiftMode
 
@@ -402,7 +407,8 @@ class PlaybackCoordinator(
                 resumePositionMs = if (request.isLive) 0L else request.resumePositionMs,
                 localUri = request.localUri,
                 externalSubtitleUri = _uiState.value.externalSubtitleUri,
-                mediaTitle = request.title
+                mediaTitle = request.title,
+                fineBufferDelaySec = currentFineBufferDelaySec
             )
         } else {
             media3Controller.hardStop()
@@ -422,7 +428,8 @@ class PlaybackCoordinator(
                 isLive = request.isLive,
                 bufferProfile = currentBufferProfile,
                 softwareDecode = softwareDecode,
-                resumeSec = if (request.isLive) 0.0 else request.resumePositionMs / 1000.0
+                resumeSec = if (request.isLive) 0.0 else request.resumePositionMs / 1000.0,
+                fineBufferDelaySec = currentFineBufferDelaySec
             )
         }
         startWatchdogs(request.isLive, gen)
@@ -639,7 +646,8 @@ class PlaybackCoordinator(
                     profile = currentBufferProfile,
                     resumePositionMs = if (req.isLive) 0L else pos,
                     localUri = req.localUri,
-                    externalSubtitleUri = uri
+                    externalSubtitleUri = uri,
+                    fineBufferDelaySec = currentFineBufferDelaySec
                 )
             }
             ActiveEngine.CAST -> Unit
@@ -671,18 +679,16 @@ class PlaybackCoordinator(
         val url = st.resolvedUrl.ifBlank { req.streamUrl }
         if (url.isBlank() || req.localUri != null) return ""
 
-        val maxConnections = (req.playlist?.maxConnections ?: 1).coerceAtLeast(1)
-        val path = chooseRecordingPath(
+        val path = chooseLiveRecordingPath(
             engine = st.engine,
             hasMpvView = activeMpvView != null,
-            timeshiftRunning = timeshiftManager.isRunning(),
-            maxConnections = maxConnections
+            timeshiftRunning = timeshiftManager.isRunning()
         )
         flightRecorder.log(
             category = "recorder",
             eventName = "REC_PATH",
-            message = "Kayıt yolu seçildi: ${path.key} (maxConn=$maxConnections)",
-            details = mapOf("path" to path.key, "maxConnections" to maxConnections)
+            message = "Kayıt yolu seçildi: ${path.key} (tek bağlantı)",
+            details = mapOf("path" to path.key)
         )
 
         when (path) {
@@ -695,22 +701,44 @@ class PlaybackCoordinator(
                 _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı (tek bağlantı · MPV)") }
             }
             RecordingPath.TEE -> {
-                streamRecorder.startTimeshiftTeeRecording(req.title, timeshiftManager)
-                _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı (tek bağlantı · Timeshift)") }
+                val started = streamRecorder.startTimeshiftByteTeeRecording(req.title, timeshiftManager)
+                _uiState.update {
+                    it.copy(
+                        statusBanner = if (started) "Canlı kayıt başlatıldı (tek bağlantı · Timeshift)"
+                        else "Kayıt başlatılamadı (Timeshift hazır değil)"
+                    )
+                }
             }
-            RecordingPath.TEE_FORCED -> {
-                // Single-connection guarantee (H4): stop direct player socket, open single Timeshift
-                // upstream socket, and tee every closed TS segment directly into the recording file.
+            RecordingPath.TEE_FORCED, RecordingPath.DIRECT -> {
+                // Single-connection guarantee (H4): NEVER open a 2nd upstream socket for live recording.
+                // Stop player first, re-resolve Stalker single-use play_token if MAG, start Timeshift relay,
+                // then attach byte-level tee directly to the active relay read loop.
                 val gen = ++loadGeneration
                 media3Controller.hardStop()
                 activeMpvView?.stopPlayback()
-                startWithTimeshift(url, st.resolvedHeaders, st.engine, gen)
-                streamRecorder.startTimeshiftTeeRecording(req.title, timeshiftManager)
                 _uiState.update { it.copy(statusBanner = "Tek bağlantılı kayıt başlatılıyor (Timeshift)…") }
-            }
-            RecordingPath.DIRECT -> {
-                streamRecorder.startDirectRecording(req.title, url, st.resolvedHeaders)
-                _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı") }
+                scope.launch {
+                    try {
+                        val (freshUrl, freshHeaders) = if (req.playlist?.source == "stalker" && req.streamCmd.isNotBlank()) {
+                            resolveForHost(req, currentHostIdx)
+                        } else {
+                            url to st.resolvedHeaders
+                        }
+                        if (gen != loadGeneration) return@launch
+                        _uiState.update { it.copy(resolvedUrl = freshUrl, resolvedHeaders = freshHeaders) }
+                        startWithTimeshift(freshUrl, freshHeaders, st.engine, gen)
+                        val started = streamRecorder.startTimeshiftByteTeeRecording(req.title, timeshiftManager)
+                        if (started) {
+                            _uiState.update { it.copy(statusBanner = "Canlı kayıt başlatıldı (tek bağlantı · Timeshift)") }
+                        } else {
+                            _uiState.update { it.copy(statusBanner = "Kayıt başlatılamadı (Timeshift başlatılamadı)") }
+                        }
+                    } catch (t: Throwable) {
+                        if (gen != loadGeneration) return@launch
+                        flightRecorder.log("recorder", "REC_RESOLVE_FAIL", t.message.orEmpty(), "ERROR")
+                        _uiState.update { it.copy(statusBanner = "Kayıt başlatılamadı: ${t.message}") }
+                    }
+                }
             }
         }
         return ""
@@ -803,6 +831,20 @@ class PlaybackCoordinator(
     }
 
     companion object {
+        /**
+         * H4 strict live single-connection path selector: Media3 live streams NEVER open
+         * a second upstream connection (always MPV native, active Timeshift TEE, or TEE_FORCED).
+         */
+        fun chooseLiveRecordingPath(
+            engine: ActiveEngine,
+            hasMpvView: Boolean,
+            timeshiftRunning: Boolean
+        ): RecordingPath = when {
+            engine == ActiveEngine.MPV && hasMpvView -> RecordingPath.MPV
+            timeshiftRunning -> RecordingPath.TEE
+            else -> RecordingPath.TEE_FORCED
+        }
+
         fun chooseRecordingPath(
             engine: ActiveEngine,
             hasMpvView: Boolean,

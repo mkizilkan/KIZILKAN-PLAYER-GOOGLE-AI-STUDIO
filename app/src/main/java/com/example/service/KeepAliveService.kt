@@ -15,69 +15,92 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Reference-counted foreground service helper (H5a) keeping long-running catalog imports,
- * MAG/Xtream refreshes, EPG updates, Drive backups, and downloads alive when the app
- * temporarily moves to the background.
+ * Reference-counted foreground service coordinator (H5a):
+ * - Each active job holds a unique token mapped to its Turkish status label.
+ * - Starts KeepAliveService ONLY on empty -> non-empty transition.
+ * - NEVER calls external stopService() (which crashes Android if startForeground() hasn't run yet).
+ * - Instead, KeepAliveService observes [labels] and cleanly stops ITSELF once empty.
  */
 object KeepAlive {
-    private val refCount = AtomicInteger(0)
+    private val holders = ConcurrentHashMap<String, String>()
+    private val _labels = MutableStateFlow<List<String>>(emptyList())
+    val labels: StateFlow<List<String>> = _labels.asStateFlow()
+
+    @Volatile var lastStartError: String? = null
     @Volatile var onTimeoutHook: ((Int) -> Unit)? = null
 
-    fun activeCount(): Int = refCount.get()
+    fun activeCount(): Int = holders.size
 
-    fun acquire(context: Context, label: String) {
-        val count = refCount.incrementAndGet()
-        val appCtx = context.applicationContext
-        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
-            action = KeepAliveService.ACTION_START_OR_UPDATE
-            putExtra(KeepAliveService.EXTRA_LABEL, label)
-            putExtra(KeepAliveService.EXTRA_COUNT, count)
-        }
-        runCatching {
-            ContextCompat.startForegroundService(appCtx, intent)
-        }
-    }
-
-    fun update(context: Context, label: String) {
-        val count = refCount.get()
-        if (count <= 0) return
-        val appCtx = context.applicationContext
-        val intent = Intent(appCtx, KeepAliveService::class.java).apply {
-            action = KeepAliveService.ACTION_START_OR_UPDATE
-            putExtra(KeepAliveService.EXTRA_LABEL, label)
-            putExtra(KeepAliveService.EXTRA_COUNT, count)
-        }
-        runCatching {
-            appCtx.startService(intent)
-        }
-    }
-
-    fun release(context: Context) {
-        val remaining = refCount.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
-        val appCtx = context.applicationContext
-        if (remaining == 0) {
+    fun acquire(context: Context?, token: String, label: String) {
+        val wasEmpty = holders.isEmpty()
+        holders[token] = label
+        _labels.value = holders.values.toList()
+        if (wasEmpty && context != null) {
+            val appCtx = context.applicationContext
             runCatching {
-                appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+                ContextCompat.startForegroundService(
+                    appCtx,
+                    Intent(appCtx, KeepAliveService::class.java)
+                )
+            }.onFailure { err ->
+                lastStartError = "${err::class.java.simpleName}: ${err.message}"
             }
         }
+    }
+
+    /** Convenience overload generating a token automatically and returning it for release. */
+    fun acquire(context: Context, label: String): String {
+        val token = "ka_${UUID.randomUUID()}"
+        acquire(context, token, label)
+        return token
+    }
+
+    fun update(token: String, label: String) {
+        if (holders.containsKey(token)) {
+            holders[token] = label
+            _labels.value = holders.values.toList()
+        }
+    }
+
+    fun release(token: String) {
+        holders.remove(token)
+        _labels.value = holders.values.toList()
+    }
+
+    /** Test-only reset helper. */
+    fun clearAllForTest() {
+        holders.clear()
+        _labels.value = emptyList()
+        lastStartError = null
     }
 }
 
 /**
- * Foreground service of type `dataSync` (H5a) with Android 15 (API 35) `onTimeout` compliance.
+ * Foreground service of type `dataSync` (H5a) with strict 5-second startForeground compliance
+ * and Android 15 (API 35) `onTimeout` self-termination.
  */
 class KeepAliveService : Service() {
 
     companion object {
         const val CHANNEL_ID = "kizilkan_keepalive"
         const val NOTIF_ID = 4101
-        const val ACTION_START_OR_UPDATE = "com.example.service.KEEPALIVE_START_OR_UPDATE"
-        const val EXTRA_LABEL = "extra_label"
-        const val EXTRA_COUNT = "extra_count"
     }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var watchJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -88,26 +111,66 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
-        val label = intent?.getStringExtra(EXTRA_LABEL)?.takeIf { it.isNotBlank() }
-            ?: "Katalog ve senkronizasyon görevi sürüyor…"
-        val count = intent?.getIntExtra(EXTRA_COUNT, 1) ?: 1
-        val notif = buildNotification(label, count)
+        // CRITICAL (H5a): Always call startForeground IMMEDIATELY even if labels is already empty,
+        // avoiding ForegroundServiceDidNotStartInTimeException.
+        val currentLabels = KeepAlive.labels.value
+        val notif = buildNotification(currentLabels)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
             0
         }
-        runCatching {
+        val started = runCatching {
             ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
-        }.onFailure {
+            true
+        }.getOrDefault(false)
+
+        if (!started) {
             stopSelf()
+            return START_NOT_STICKY
         }
+
+        if (currentLabels.isEmpty()) {
+            stopGracefully()
+            return START_NOT_STICKY
+        }
+
+        startWatchingLabels()
         return START_NOT_STICKY
+    }
+
+    private fun startWatchingLabels() {
+        if (watchJob?.isActive == true) return
+        watchJob = serviceScope.launch {
+            KeepAlive.labels.collect { activeLabels ->
+                if (activeLabels.isEmpty()) {
+                    stopGracefully()
+                } else {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm?.notify(NOTIF_ID, buildNotification(activeLabels))
+                }
+            }
+        }
+    }
+
+    private fun stopGracefully() {
+        watchJob?.cancel()
+        watchJob = null
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        stopSelf()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         runCatching { KeepAlive.onTimeoutHook?.invoke(fgsType) }
-        stopSelf()
+        stopGracefully()
+    }
+
+    override fun onDestroy() {
+        watchJob?.cancel()
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -127,22 +190,28 @@ class KeepAliveService : Service() {
         }
     }
 
-    private fun buildNotification(label: String, activeCount: Int): Notification {
+    private fun buildNotification(labels: List<String>): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, piFlags)
 
-        val title = if (activeCount > 1) {
-            "KIZILKAN Player · $activeCount aktif işlem"
+        val count = labels.size
+        val title = if (count > 1) {
+            "KIZILKAN Player · $count aktif işlem"
         } else {
             "KIZILKAN Player"
+        }
+        val text = when {
+            labels.isEmpty() -> "Arka plan görevi tamamlanıyor…"
+            labels.size == 1 -> labels.first()
+            else -> labels.take(2).joinToString(" • ")
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText(label)
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setOngoing(true)
             .setSilent(true)

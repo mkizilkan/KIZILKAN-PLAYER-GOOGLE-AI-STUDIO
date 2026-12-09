@@ -105,7 +105,7 @@ class DownloadManager(
     private fun startDownloadJob(entity: DownloadEntity) {
         activeJobs[entity.id]?.cancel()
         val job = scope.launch {
-            KeepAlive.acquire(context, "İndiriliyor: ${entity.title}")
+            val keepAliveToken = KeepAlive.acquire(context, "İndiriliyor: ${entity.title}")
             val file = File(entity.localFilePath).apply { parentFile?.mkdirs() }
             val existingBytes = if (file.exists()) file.length() else 0L
             val headers = HttpClients.parseHeadersMap(entity.headersJson)
@@ -173,7 +173,7 @@ class DownloadManager(
                     flightRecorder.log("downloads", "DL_FAIL", "${entity.title}: ${t.message}", "ERROR")
                 }
             } finally {
-                KeepAlive.release(context)
+                KeepAlive.release(keepAliveToken)
                 activeJobs.remove(entity.id)
             }
         }

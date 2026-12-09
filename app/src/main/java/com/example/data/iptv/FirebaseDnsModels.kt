@@ -84,7 +84,8 @@ data class DirectoryPanel(
     val notificationsCount: Int = 0,
     val isZeroWeb: Boolean = false,
     val isWeb: Boolean = false,
-    val hostsLimit: Int? = null
+    val hostsLimit: Int? = null,
+    val themeColor: String = ""
 ) {
     fun effectiveTitle(): String = displayName.ifBlank { panelName }
 }
@@ -321,14 +322,107 @@ object FirebaseDnsDirectory {
             ?: readMetaBoolean(recMap, "isClosed", "is_closed", "closed")
     }
 
+    private val hexColorRegex = Regex("^#[0-9A-Fa-f]{6}$")
+
+    /**
+     * F1: Allows only http:// or https:// URLs with a valid host. Rejects javascript:, file:, data:, intent:.
+     */
+    fun sanitizeHttpUrl(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank() || sentinelTokenRegex.matches(trimmed) || badCharsRegex.containsMatchIn(trimmed)) return ""
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "http" && scheme != "https") return ""
+            if (uri.host.isNullOrBlank()) return ""
+            trimmed
+        }.getOrDefault("")
+    }
+
+    /**
+     * F1: Allows only http://, https://, or tg:// links (plus bare t.me / wa.me upgraded to https://).
+     */
+    fun sanitizeWebOrTgUrl(raw: String?): String {
+        var trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank() || sentinelTokenRegex.matches(trimmed) || badCharsRegex.containsMatchIn(trimmed)) return ""
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("t.me/") || lower.startsWith("wa.me/") || lower.startsWith("www.")) {
+            trimmed = "https://$trimmed"
+        }
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme == "http" || scheme == "https") {
+                if (uri.host.isNullOrBlank()) return ""
+                trimmed
+            } else if (scheme == "tg") {
+                if (uri.schemeSpecificPart.isNullOrBlank()) return ""
+                trimmed
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+    }
+
+    /**
+     * F1/F7: Validates #RRGGBB hex color strings; returns empty string for invalid values.
+     */
+    fun sanitizeHexColor(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank() || sentinelTokenRegex.matches(trimmed)) return ""
+        val normalized = if (trimmed.length == 6 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            "#$trimmed"
+        } else {
+            trimmed
+        }
+        return if (hexColorRegex.matches(normalized)) normalized.uppercase(Locale.ROOT) else ""
+    }
+
+    /**
+     * F4: Finds hosts and optional custom User-Agent for [panelName] inside a full Master/Servers.json
+     * payload using exact key match first, then Turkish-normalized panelNameKey match on the SAME panel only.
+     */
+    fun findHostsByNormalizedName(serversJson: String, panelName: String): Pair<List<String>, String> {
+        val target = panelName.trim()
+        if (target.isBlank() || serversJson.isBlank()) return emptyList<String>() to ""
+        val serversObj = SimpleJson.parse(serversJson) as? Map<*, *> ?: return emptyList<String>() to ""
+        val targetNorm = panelNameKey(target)
+
+        fun extractFromRecord(recMap: Map<*, *>): Pair<List<String>, String> {
+            val hostsRaw = recMap["Hosts"] ?: recMap["hosts"]
+            val values: List<String?> = when (hostsRaw) {
+                is Map<*, *> -> hostsRaw.values.map { it as? String }
+                is List<*> -> hostsRaw.map { it as? String }
+                is String -> listOf(hostsRaw)
+                else -> emptyList()
+            }
+            return validPanelHosts(values) to extractRecordUserAgent(recMap)
+        }
+
+        val exact = serversObj[target] as? Map<*, *>
+        if (exact != null) {
+            val res = extractFromRecord(exact)
+            if (res.first.isNotEmpty()) return res
+        }
+        for ((kObj, vObj) in serversObj) {
+            val key = (kObj as? String)?.trim().orEmpty()
+            val recMap = vObj as? Map<*, *> ?: continue
+            if (key.isNotBlank() && panelNameKey(key) == targetNorm) {
+                val res = extractFromRecord(recMap)
+                if (res.first.isNotEmpty()) return res
+            }
+        }
+        return emptyList<String>() to ""
+    }
+
     private fun extractRecordLinks(recMap: Map<*, *>): Map<String, String> {
         val raw = (recMap["Links"] ?: recMap["links"]) as? Map<*, *> ?: return emptyMap()
         val out = linkedMapOf<String, String>()
         for ((k, v) in raw) {
             val label = k?.toString()?.trim().orEmpty()
-            val value = v?.toString()?.trim().orEmpty()
-            if (label.isNotBlank() && value.isNotBlank() && !sentinelTokenRegex.matches(value)) {
-                out[label] = value
+            val cleanUrl = sanitizeWebOrTgUrl(v?.toString())
+            if (label.isNotBlank() && cleanUrl.isNotBlank()) {
+                out[label] = cleanUrl
             }
         }
         return out
@@ -470,7 +564,7 @@ object FirebaseDnsDirectory {
             val userAgent = extractRecordUserAgent(recMap)
             val isClosed = extractRecordIsClosed(recMap)
             val displayName = readCleanMetaString(recMap, "Name", "name")
-            val logoUrl = readCleanMetaString(recMap, "Icon", "icon", "logo", "Logo", "logoUrl")
+            val logoUrl = sanitizeHttpUrl(readCleanMetaString(recMap, "Icon", "icon", "logo", "Logo", "logoUrl"))
             val announcement = readCleanMetaString(infoMap, "message", "announcement", "notice")
                 .ifBlank { readCleanMetaString(recMap, "announcement", "Announcement", "notice", "message") }
             val expireRaw = readCleanMetaString(recMap, "expire", "exprie", "expireDate", "exp_date")
@@ -481,13 +575,17 @@ object FirebaseDnsDirectory {
             val defaultAndroidPlayer = readCleanMetaString(recMap, "DefaultAndroidPlayer", "defaultAndroidPlayer")
             val allowDownload = readMetaBoolean(recMap, "allowDownload")
             val canSelectDns = readMetaBooleanNullable(infoMap, "can_select_dns", "canSelectDns")
-            val downloadUrl = readCleanMetaString(infoMap, "Download", "download")
+            val downloadUrl = sanitizeHttpUrl(readCleanMetaString(infoMap, "Download", "download"))
             val links = extractRecordLinks(recMap)
             val offersCount = countContainerEntries(recMap["Offers"] ?: recMap["Offer"] ?: recMap["offers"])
             val notificationsCount = countContainerEntries(recMap["notifications"] ?: recMap["Notifications"])
             val isZeroWeb = readMetaBoolean(recMap, "isZeroWeb", "isZero")
             val isWeb = readMetaBoolean(recMap, "isWeb")
             val hostsLimit = recMap["hosts_limit"]?.toString()?.trim()?.toIntOrNull()
+            val themeColor = sanitizeHexColor(
+                readCleanMetaString(infoMap, "theme_color", "themeColor", "color", "primaryColor")
+                    .ifBlank { readCleanMetaString(recMap, "theme_color", "themeColor", "Color", "color") }
+            )
 
             val normKey = panelNameKey(panelName)
             val displayNormKey = if (displayName.isNotBlank()) panelNameKey(displayName) else ""
@@ -535,7 +633,8 @@ object FirebaseDnsDirectory {
                     notificationsCount = notificationsCount,
                     isZeroWeb = isZeroWeb,
                     isWeb = isWeb,
-                    hostsLimit = hostsLimit
+                    hostsLimit = hostsLimit,
+                    themeColor = themeColor
                 )
             )
         }
@@ -607,7 +706,8 @@ object FirebaseDnsDirectory {
                 notificationsCount = maxOf(prev?.notificationsCount ?: 0, item.notificationsCount),
                 isZeroWeb = (prev?.isZeroWeb == true) || item.isZeroWeb,
                 isWeb = (prev?.isWeb == true) || item.isWeb,
-                hostsLimit = prev?.hostsLimit ?: item.hostsLimit
+                hostsLimit = prev?.hostsLimit ?: item.hostsLimit,
+                themeColor = prev?.themeColor?.ifBlank { item.themeColor } ?: item.themeColor
             )
         }
         return merged.values.sortedBy { panelNameKey(it.panelName) }

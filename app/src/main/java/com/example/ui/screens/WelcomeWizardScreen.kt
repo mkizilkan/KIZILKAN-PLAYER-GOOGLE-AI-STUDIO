@@ -251,51 +251,57 @@ fun WelcomeWizardScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "TEMA SEÇİMİ (v18.7.42 PALETLERİ)",
+                        text = "TEMA SEÇİMİ",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = palette.textSecondary
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        KizilkanPalettes.all.forEach { pal ->
-                            val isSelected = pal.id == selectedThemeId
-                            Surface(
-                                color = pal.background,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(
-                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) pal.primary else pal.border
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .tvFocusSurface(
-                                        selected = isSelected,
-                                        baseBackground = pal.background,
-                                        onClick = { onSelectTheme(pal.id) }
-                                    )
-                                    .testTag("welcome_theme_${pal.id}")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KizilkanPalettes.all.chunked(2).forEach { rowPalettes ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(pal.primary))
-                                        Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(pal.surface))
-                                        Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(pal.surfaceElevated))
+                                rowPalettes.forEach { pal ->
+                                    val isSelected = pal.id == selectedThemeId
+                                    Surface(
+                                        color = pal.background,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(
+                                            width = if (isSelected) 2.5.dp else 1.dp,
+                                            color = if (isSelected) pal.primary else pal.border
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .tvFocusSurface(
+                                                selected = isSelected,
+                                                baseBackground = pal.background,
+                                                onClick = { onSelectTheme(pal.id) }
+                                            )
+                                            .testTag("welcome_theme_${pal.id}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Box(modifier = Modifier.size(12.dp).clip(CircleShape).background(pal.primary))
+                                                Box(modifier = Modifier.size(12.dp).clip(CircleShape).background(pal.surfaceElevated))
+                                            }
+                                            Text(
+                                                text = pal.displayName,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = pal.textPrimary,
+                                                maxLines = 1
+                                            )
+                                        }
                                     }
-                                    Text(
-                                        text = pal.displayName,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = pal.textPrimary,
-                                        maxLines = 1
-                                    )
                                 }
+                                if (rowPalettes.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
                     }

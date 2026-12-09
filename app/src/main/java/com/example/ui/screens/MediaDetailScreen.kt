@@ -6,12 +6,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -60,6 +63,7 @@ import com.example.data.iptv.VodDetail
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.tvFocusSurface
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MediaDetailScreen(
     item: MediaItemEntity,
@@ -91,7 +95,10 @@ fun MediaDetailScreen(
     val cast = seriesDetail?.cast?.ifBlank { item.castText } ?: vodDetail?.cast?.ifBlank { item.castText } ?: item.castText
 
     Surface(color = palette.background, modifier = Modifier.fillMaxSize()) {
-        LazyColumn(contentPadding = PaddingValues(bottom = 32.dp)) {
+        LazyColumn(
+            modifier = Modifier.navigationBarsPadding(),
+            contentPadding = PaddingValues(bottom = 32.dp)
+        ) {
             // Backdrop Hero
             item {
                 Box(
@@ -147,7 +154,10 @@ fun MediaDetailScreen(
             // Primary Actions & Synopsis
             item {
                 Column(modifier = Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         if (item.kind != "series") {
                             Button(
                                 onClick = { onPlayMovie(item) },
