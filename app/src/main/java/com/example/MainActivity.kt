@@ -83,8 +83,9 @@ import com.example.ui.screens.ParentalPinModal
 import com.example.ui.screens.PlaylistSelectScreen
 import com.example.ui.screens.PlaylistTransferScreen
 import com.example.ui.screens.ProfileSelectScreen
+import com.example.ui.screens.CategorizedSettingsScreen
 import com.example.ui.screens.ProxyAndHealthScreen
-import com.example.ui.screens.SettingsAndDiagnosticsScreen
+import com.example.ui.screens.RecordingsScreen
 import com.example.ui.screens.StatsScreen
 import com.example.ui.screens.WelcomeWizardScreen
 import com.example.ui.theme.KizilkanTheme
@@ -105,6 +106,7 @@ enum class ActiveModalRoute {
     EDIT_PLAYLIST,
     HIDDEN_MANAGER,
     DOWNLOADS,
+    RECORDINGS,
     LINK_TESTER,
     SETTINGS,
     EPG,
@@ -135,7 +137,8 @@ class MainActivity : AppCompatActivity() {
             KizilkanAppRoot(
                 viewModel = viewModel,
                 hardwareIsTv = hardwareIsTv,
-                onEnterPiP = { enterAppPiP() }
+                onEnterPiP = { enterAppPiP() },
+                onUpdatePiPAutoEnter = { autoEnter -> updatePiPParams(autoEnter) }
             )
         }
     }
@@ -147,11 +150,38 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (viewModel.isPlayerOpen.value &&
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            viewModel.isPlayerOpen.value &&
             !viewModel.playbackState.value.isCasting &&
             !viewModel.settings.value.backgroundPlaybackEnabled
         ) {
             enterAppPiP()
+        }
+    }
+
+    private fun buildPiPParams(autoEnter: Boolean): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+        val decor = window?.decorView
+        if (decor != null && decor.width > 0 && decor.height > 0) {
+            val rect = android.graphics.Rect(0, 0, decor.width, decor.height)
+            builder.setSourceRectHint(rect)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePiPParams(autoEnter: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            runCatching {
+                buildPiPParams(autoEnter)?.let { setPictureInPictureParams(it) }
+            }
         }
     }
 
@@ -160,9 +190,7 @@ class MainActivity : AppCompatActivity() {
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
             runCatching {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
+                val params = buildPiPParams(autoEnter = false) ?: return
                 enterPictureInPictureMode(params)
             }
         }
@@ -197,7 +225,8 @@ class MainActivity : AppCompatActivity() {
 private fun KizilkanAppRoot(
     viewModel: MainViewModel,
     hardwareIsTv: Boolean,
-    onEnterPiP: () -> Unit
+    onEnterPiP: () -> Unit,
+    onUpdatePiPAutoEnter: (Boolean) -> Unit
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val playlists by viewModel.sortedPlaylists.collectAsStateWithLifecycle()
@@ -214,10 +243,16 @@ private fun KizilkanAppRoot(
     val customGroups by viewModel.customGroups.collectAsStateWithLifecycle()
     val customGroupMemberships by viewModel.customGroupMemberships.collectAsStateWithLifecycle()
     val isPlayerOpen by viewModel.isPlayerOpen.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val bulkMagState by viewModel.bulkMagState.collectAsStateWithLifecycle()
     val bulkXtreamState by viewModel.bulkXtreamState.collectAsStateWithLifecycle()
     val scanSessions by viewModel.scanSessions.collectAsStateWithLifecycle()
     val oneTimeRecoveryCodeNotice by viewModel.oneTimeRecoveryCodeNotice.collectAsStateWithLifecycle()
+
+    LaunchedEffect(isPlayerOpen, playbackState.isCasting, settings.backgroundPlaybackEnabled) {
+        val shouldAutoEnter = isPlayerOpen && !playbackState.isCasting && !settings.backgroundPlaybackEnabled
+        onUpdatePiPAutoEnter(shouldAutoEnter)
+    }
 
     val isTvMode = when (settings.tvModeOverride) {
         TvModeOverride.TV -> true
@@ -433,6 +468,7 @@ private fun KizilkanAppRoot(
                         bulkAccountAddEnabled = settings.bulkAccountAddEnabled,
                         firebaseCodeSourceUrl = settings.firebaseCodeSourceUrl,
                         firebaseDirectory = catalogState.firebaseDirectory,
+                        firebaseDirectoryStats = catalogState.firebaseDirectoryStats,
                         isLoadingFirebaseDirectory = catalogState.isLoadingFirebaseDirectory,
                         isFirebaseDiscovering = catalogState.isFirebaseDiscovering,
                         firebaseDiscoveryProgress = catalogState.firebaseDiscoveryProgress,
@@ -529,7 +565,16 @@ private fun KizilkanAppRoot(
                         onTogglePin = viewModel::togglePlaylistPinned,
                         onMove = viewModel::movePlaylist,
                         onMoveTop = viewModel::movePlaylistToTop,
-                        onMoveBottom = viewModel::movePlaylistToBottom
+                        onMoveBottom = viewModel::movePlaylistToBottom,
+                        isRefreshingAll = catalogState.isRefreshingAll,
+                        refreshAllStatus = catalogState.refreshAllStatus,
+                        onRefreshAll = {
+                            ensureNotificationPermissionIfNeeded()
+                            viewModel.refreshAllPlaylists()
+                        },
+                        onCancelRefreshAll = viewModel::cancelRefreshAll,
+                        onTestConnection = viewModel::testPlaylistConnection,
+                        onShowMessage = viewModel::showToast
                     )
                 }
                 ActiveModalRoute.EDIT_PLAYLIST -> {
@@ -566,6 +611,19 @@ private fun KizilkanAppRoot(
                         onResume = viewModel.downloadManager::resume,
                         onDelete = viewModel.downloadManager::delete,
                         onPlayOffline = viewModel::playDownloadedItem
+                    )
+                }
+                ActiveModalRoute.RECORDINGS -> {
+                    RecordingsScreen(
+                        recordings = catalogState.recordings,
+                        onRefresh = viewModel::loadRecordings,
+                        onPlay = { entry ->
+                            activeRoute = ActiveModalRoute.NONE
+                            viewModel.playRecording(entry)
+                        },
+                        onDelete = viewModel::deleteRecording,
+                        onShowMessage = viewModel::showToast,
+                        onClose = { activeRoute = ActiveModalRoute.SETTINGS }
                     )
                 }
                 ActiveModalRoute.LINK_TESTER -> {
@@ -662,10 +720,14 @@ private fun KizilkanAppRoot(
                     )
                 }
                 ActiveModalRoute.SETTINGS -> {
-                    SettingsAndDiagnosticsScreen(
+                    CategorizedSettingsScreen(
                         settings = settings,
                         profiles = profiles,
                         flightEvents = flightEvents,
+                        availableCategories = catalogState.availableParentalCategories,
+                        isRefreshingAll = catalogState.isRefreshingAll,
+                        refreshAllStatus = catalogState.refreshAllStatus,
+                        recordingsCount = catalogState.recordings.size,
                         driveConnected = catalogState.driveConnected,
                         driveBackups = catalogState.driveBackups,
                         isDriveBusy = catalogState.isDriveBusy,
@@ -682,6 +744,14 @@ private fun KizilkanAppRoot(
                         onSwitchProfile = viewModel::switchProfile,
                         onCreateProfile = viewModel::createProfile,
                         onConfigureParental = viewModel::configureParental,
+                        onToggleParentalLockedCategory = viewModel::toggleParentalLockedCategory,
+                        onClearParentalLockedCategories = viewModel::clearParentalLockedCategories,
+                        onRefreshAllPlaylists = {
+                            ensureNotificationPermissionIfNeeded()
+                            viewModel.refreshAllPlaylists()
+                        },
+                        onCancelRefreshAll = viewModel::cancelRefreshAll,
+                        onSetAutoRefresh = viewModel::setAutoRefresh,
                         onExportBackup = viewModel::exportEncryptedBackup,
                         onRestoreBackup = { text, pass, sel -> viewModel.restoreEncryptedBackup(text, pass, sel) },
                         onDriveAuthorized = viewModel::onDriveAuthorized,
@@ -692,6 +762,10 @@ private fun KizilkanAppRoot(
                         onClearDiagnostics = { viewModel.flightRecorder.clear() },
                         onShowMessage = viewModel::showToast,
                         onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
+                        onOpenRecordings = {
+                            viewModel.loadRecordings()
+                            activeRoute = ActiveModalRoute.RECORDINGS
+                        },
                         onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
                         onOpenHiddenManager = { activeRoute = ActiveModalRoute.HIDDEN_MANAGER },
                         onOpenStats = { activeRoute = ActiveModalRoute.STATS },

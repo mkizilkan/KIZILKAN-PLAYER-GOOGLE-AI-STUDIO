@@ -1,0 +1,135 @@
+package com.example
+
+import com.example.data.iptv.DirectoryScope
+import com.example.data.iptv.FirebaseDnsDirectory
+import com.example.data.iptv.PlaylistExpiry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FirebaseDirectoryExtendedTest {
+
+    @Test
+    fun `parseRtdbDirectoryDetailed extracts nested Information fields, expire, player, links and case-insensitive codes`() {
+        val serversJson = """
+            {
+              "AlphaPanel": {
+                "Name": "Alpha Display",
+                "Hosts": ["http://alpha1.example.com:8080", "http://alpha2.example.com:8080"],
+                "expire": "29/4/2027",
+                "DefaultAndroidPlayer": "ExoPlayer",
+                "allowDownload": true,
+                "isZeroWeb": true,
+                "hosts_limit": 5,
+                "Links": { "Telegram": "https://t.me/alpha_support" },
+                "Offers": [{ "title": "Promo" }],
+                "notifications": [{ "msg": "Hello" }],
+                "Information": {
+                  "user_agent": "AlphaCustomUA/2.0",
+                  "isClosed": false,
+                  "can_select_dns": true,
+                  "Download": "https://alpha.example.com/app.apk",
+                  "message": "Hoş geldiniz"
+                }
+              },
+              "ClosedExpiredPanel": {
+                "Hosts": "http://closed.example.com:8080",
+                "expire": "15/01/2020",
+                "Information": {
+                  "isClosed": true
+                }
+              },
+              "UnlimitedTypoPanel": {
+                "Hosts": ["http://unlim.example.com:8080"],
+                "expire": "ulimited"
+              },
+              "NoHostsRecord": {
+                "Name": "Empty"
+              }
+            }
+        """.trimIndent()
+        val codesJson = """{ "1001": "alphapanel" }"""
+
+        val parsed = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(
+            baseUrl = FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+            codesJson = codesJson,
+            serversJson = serversJson
+        )
+
+        assertEquals(4, parsed.rawCount)
+        assertEquals(1, parsed.skippedNoHostsCount)
+        assertEquals(3, parsed.panels.size)
+
+        val alpha = parsed.panels.first { it.panelName == "AlphaPanel" }
+        assertEquals("Alpha Display", alpha.displayName)
+        assertEquals("AlphaCustomUA/2.0", alpha.userAgent)
+        assertFalse(alpha.isClosed)
+        assertFalse(alpha.isExpired)
+        assertEquals("ExoPlayer", alpha.defaultAndroidPlayer)
+        assertTrue(alpha.allowDownload)
+        assertEquals(true, alpha.canSelectDns)
+        assertEquals("https://alpha.example.com/app.apk", alpha.downloadUrl)
+        assertEquals("Hoş geldiniz", alpha.announcement)
+        assertEquals(mapOf("Telegram" to "https://t.me/alpha_support"), alpha.links)
+        assertEquals(1, alpha.offersCount)
+        assertEquals(1, alpha.notificationsCount)
+        assertEquals(5, alpha.hostsLimit)
+        assertEquals("1001", alpha.code)
+        assertTrue(alpha.codes.contains("1001"))
+
+        val closed = parsed.panels.first { it.panelName == "ClosedExpiredPanel" }
+        assertTrue(closed.isClosed)
+        assertTrue(closed.isExpired)
+        assertEquals(1, closed.hosts.size)
+
+        val unlim = parsed.panels.first { it.panelName == "UnlimitedTypoPanel" }
+        assertTrue(unlim.isUnlimitedExpire)
+        assertFalse(unlim.isExpired)
+    }
+
+    @Test
+    fun `filterDirectory supports CODED scope, hideExpired, and onlyWithUserAgent`() {
+        val serversJson = """
+            {
+              "ActiveCoded": {
+                "Hosts": ["http://a.example.com:8080"],
+                "expire": "31/12/2030",
+                "Information": { "user_agent": "CustomUA" }
+              },
+              "ExpiredPanel": {
+                "Hosts": ["http://b.example.com:8080"],
+                "expire": "01/01/2021"
+              }
+            }
+        """.trimIndent()
+        val parsed = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(
+            baseUrl = FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+            codesJson = """{ "777": "ActiveCoded" }""",
+            serversJson = serversJson
+        )
+        val merged = FirebaseDnsDirectory.mergeDirectory(parsed.panels)
+
+        val codedOnly = FirebaseDnsDirectory.filterDirectory(merged, DirectoryScope.CODED, "")
+        assertEquals(1, codedOnly.size)
+        assertEquals("ActiveCoded", codedOnly.first().panelName)
+
+        val activeOnly = FirebaseDnsDirectory.filterDirectory(merged, DirectoryScope.ALL, "", hideExpired = true)
+        assertEquals(1, activeOnly.size)
+        assertEquals("ActiveCoded", activeOnly.first().panelName)
+
+        val uaOnly = FirebaseDnsDirectory.filterDirectory(merged, DirectoryScope.ALL, "", onlyWithUserAgent = true)
+        assertEquals(1, uaOnly.size)
+        assertEquals("CustomUA", uaOnly.first().userAgent)
+    }
+
+    @Test
+    fun `PlaylistExpiry parses slash dates and ulimited typo accurately`() {
+        assertTrue(PlaylistExpiry.isUnlimited("ulimited"))
+        assertTrue(PlaylistExpiry.isUnlimited("unlimited"))
+        assertNotNull(PlaylistExpiry.parseMs("29/4/2027"))
+        assertNotNull(PlaylistExpiry.parseMs("2027/04/29"))
+        assertNotNull(PlaylistExpiry.parseMs("29.04.2027"))
+    }
+}

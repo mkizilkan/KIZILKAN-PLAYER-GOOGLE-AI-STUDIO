@@ -139,6 +139,7 @@ class CastController(
     }
 
     fun castLocalPhoto(uri: Uri, title: String, mimeType: String = "image/jpeg"): Boolean {
+        if (castContext == null) initialize()
         val cp = castPlayer ?: return false
         if (!cp.isCastSessionAvailable) return false
         return runCatching {

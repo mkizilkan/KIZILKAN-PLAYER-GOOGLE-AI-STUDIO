@@ -11,10 +11,13 @@ import java.util.TimeZone
  * Handles Unix seconds/milliseconds, ISO/TR/EN date formats, and unlimited keywords.
  */
 object PlaylistExpiry {
-    private val unlimitedWords = listOf("unlimited", "sınırsız", "sinirsiz", "never", "null")
+    private val unlimitedWords = listOf("unlimited", "ulimited", "sınırsız", "sinirsiz", "never", "null")
     private val patterns = listOf(
         "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd",
-        "dd.MM.yyyy HH:mm", "dd.MM.yyyy", "dd/MM/yyyy", "dd-MM-yyyy",
+        "yyyy/M/d",
+        "dd.MM.yyyy HH:mm", "dd.MM.yyyy", "d.M.yyyy",
+        "dd/MM/yyyy", "d/M/yyyy",
+        "dd-MM-yyyy", "d-M-yyyy",
         "MMMM d, yyyy, h:mm a", "MMMM d, yyyy", "d MMMM yyyy"
     )
     private val locales = listOf(Locale.US, Locale.forLanguageTag("tr-TR"))

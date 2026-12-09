@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.iptv.DirectoryPanel
 import com.example.data.iptv.DirectoryScope
+import com.example.data.iptv.DirectoryStatsSummary
 import com.example.data.iptv.DiscoveryProgress
 import com.example.data.iptv.ScanSpeedProfile
 import com.example.data.iptv.SingleDiscoveryMode
@@ -53,7 +54,7 @@ import com.example.ui.theme.LocalKizilkanPalette
 /**
  * Single-Account Xtream entry via Firebase RTDB DNS Directory (Splayer + MasterIPTV):
  * - Kodum var (Panel code + user/pass)
- * - Paneli biliyorum (Searchable merged directory + optional DNS latency picker + user/pass)
+ * - Paneli biliyorum (Searchable merged directory + multi-panel Select All + DNS latency picker + user/pass)
  * - Paneli bilmiyorum (Auto scan across chosen scope with multi-match user confirmation)
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -61,6 +62,7 @@ import com.example.ui.theme.LocalKizilkanPalette
 fun FirebaseXtreamSingleForm(
     customName: String,
     directory: List<DirectoryPanel>,
+    directoryStats: DirectoryStatsSummary? = null,
     isLoadingDirectory: Boolean,
     codeSourceUrl: String,
     isDiscovering: Boolean,
@@ -73,7 +75,7 @@ fun FirebaseXtreamSingleForm(
         mode: SingleDiscoveryMode,
         scope: DirectoryScope,
         panelCode: String,
-        selectedPanel: DirectoryPanel?,
+        selectedPanels: List<DirectoryPanel>,
         selectedHostsOverride: List<String>?,
         username: String,
         password: String,
@@ -87,7 +89,7 @@ fun FirebaseXtreamSingleForm(
     var subMode by remember { mutableStateOf(SingleDiscoveryMode.CODE) }
     var scope by remember { mutableStateOf(DirectoryScope.ALL) }
     var panelCode by remember { mutableStateOf("") }
-    var selectedPanel by remember { mutableStateOf<DirectoryPanel?>(null) }
+    var selectedPanels by remember { mutableStateOf<List<DirectoryPanel>>(emptyList()) }
     var selectedHostsOverride by remember { mutableStateOf<List<String>?>(null) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -132,14 +134,15 @@ fun FirebaseXtreamSingleForm(
             SingleDiscoveryMode.DIRECTORY -> {
                 FirebasePanelDirectoryBox(
                     directory = directory,
+                    directoryStats = directoryStats,
                     isLoadingDirectory = isLoadingDirectory,
                     scope = scope,
-                    selectedPanel = selectedPanel,
+                    selectedPanels = selectedPanels,
                     selectedHostsOverride = selectedHostsOverride,
                     onScopeChange = { scope = it },
                     onRefreshDirectory = onLoadDirectory,
-                    onSelectPanel = { panel, hosts ->
-                        selectedPanel = panel
+                    onSelectPanels = { panels, hosts ->
+                        selectedPanels = panels
                         selectedHostsOverride = hosts
                     }
                 )
@@ -190,7 +193,7 @@ fun FirebaseXtreamSingleForm(
 
         val canStart = username.isNotBlank() && password.isNotBlank() && !isDiscovering && !isImporting && when (subMode) {
             SingleDiscoveryMode.CODE -> panelCode.isNotBlank()
-            SingleDiscoveryMode.DIRECTORY -> selectedPanel != null
+            SingleDiscoveryMode.DIRECTORY -> selectedPanels.isNotEmpty()
             SingleDiscoveryMode.AUTO -> true
         }
 
@@ -200,7 +203,7 @@ fun FirebaseXtreamSingleForm(
                     subMode,
                     scope,
                     panelCode.trim(),
-                    selectedPanel,
+                    selectedPanels,
                     selectedHostsOverride,
                     username.trim(),
                     password.trim(),
@@ -216,7 +219,11 @@ fun FirebaseXtreamSingleForm(
             Text(
                 when (subMode) {
                     SingleDiscoveryMode.CODE -> "Kodu Çöz ve Tekli Xtream Doğrula"
-                    SingleDiscoveryMode.DIRECTORY -> "Seçili Panelde Tekli Xtream Doğrula"
+                    SingleDiscoveryMode.DIRECTORY -> if (selectedPanels.size > 1) {
+                        "Seçili ${selectedPanels.size} Panelde Tekli Xtream Doğrula"
+                    } else {
+                        "Seçili Panelde Tekli Xtream Doğrula"
+                    }
                     SingleDiscoveryMode.AUTO -> "Rehberde Tekli Xtream Hesabımı Bul"
                 }
             )
@@ -252,6 +259,7 @@ fun FirebaseXtreamSingleForm(
 fun FirebaseStbSingleForm(
     customName: String,
     directory: List<DirectoryPanel>,
+    directoryStats: DirectoryStatsSummary? = null,
     isLoadingDirectory: Boolean,
     codeSourceUrl: String,
     isDiscovering: Boolean,
@@ -265,7 +273,7 @@ fun FirebaseStbSingleForm(
         mode: StbAddMode,
         scope: DirectoryScope,
         panelCode: String,
-        selectedPanel: DirectoryPanel?,
+        selectedPanels: List<DirectoryPanel>,
         selectedHostsOverride: List<String>?,
         macAddress: String,
         profile: String,
@@ -281,7 +289,7 @@ fun FirebaseStbSingleForm(
     var portalUrl by remember { mutableStateOf("") }
     var backupPortalsText by remember { mutableStateOf("") }
     var panelCode by remember { mutableStateOf("") }
-    var selectedPanel by remember { mutableStateOf<DirectoryPanel?>(null) }
+    var selectedPanels by remember { mutableStateOf<List<DirectoryPanel>>(emptyList()) }
     var selectedHostsOverride by remember { mutableStateOf<List<String>?>(null) }
     var macAddress by remember { mutableStateOf("00:1A:79:") }
     var serialNumber by remember { mutableStateOf("") }
@@ -344,14 +352,15 @@ fun FirebaseStbSingleForm(
             StbAddMode.DIRECTORY -> {
                 FirebasePanelDirectoryBox(
                     directory = directory,
+                    directoryStats = directoryStats,
                     isLoadingDirectory = isLoadingDirectory,
                     scope = scope,
-                    selectedPanel = selectedPanel,
+                    selectedPanels = selectedPanels,
                     selectedHostsOverride = selectedHostsOverride,
                     onScopeChange = { scope = it },
                     onRefreshDirectory = onLoadDirectory,
-                    onSelectPanel = { panel, hosts ->
-                        selectedPanel = panel
+                    onSelectPanels = { panels, hosts ->
+                        selectedPanels = panels
                         selectedHostsOverride = hosts
                     }
                 )
@@ -449,7 +458,7 @@ fun FirebaseStbSingleForm(
 
             val canStart = macAddress.trim().length >= 17 && !isDiscovering && !isImporting && when (stbMode) {
                 StbAddMode.CODE -> panelCode.isNotBlank()
-                StbAddMode.DIRECTORY -> selectedPanel != null
+                StbAddMode.DIRECTORY -> selectedPanels.isNotEmpty()
                 StbAddMode.AUTO -> true
                 StbAddMode.MANUAL -> false
             }
@@ -460,7 +469,7 @@ fun FirebaseStbSingleForm(
                         stbMode,
                         scope,
                         panelCode.trim(),
-                        selectedPanel,
+                        selectedPanels,
                         selectedHostsOverride,
                         macAddress.trim(),
                         magProfile,
@@ -476,7 +485,11 @@ fun FirebaseStbSingleForm(
                 Text(
                     when (stbMode) {
                         StbAddMode.CODE -> "Firebase Kodu ile Tekli STB Doğrula"
-                        StbAddMode.DIRECTORY -> "Seçili Panelde Tekli STB Doğrula"
+                        StbAddMode.DIRECTORY -> if (selectedPanels.size > 1) {
+                            "Seçili ${selectedPanels.size} Panelde Tekli STB Doğrula"
+                        } else {
+                            "Seçili Panelde Tekli STB Doğrula"
+                        }
                         StbAddMode.AUTO -> "Tek MAC ile Firebase Panellerini Ara"
                         StbAddMode.MANUAL -> ""
                     }

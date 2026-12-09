@@ -35,6 +35,14 @@ data class RecordingState(
     val error: String = ""
 )
 
+data class RecordingEntry(
+    val filePath: String,
+    val fileName: String,
+    val title: String,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long
+)
+
 /**
  * Pure-JVM testable sequential TS segment tee writer (H4).
  * Drains queued segment files into a single `.ts` output file and closes cleanly on [finish]
@@ -106,9 +114,41 @@ class LiveStreamRecorder(
     private var mpvStopHook: (() -> Unit)? = null
     private var teeStopHook: (() -> Unit)? = null
 
-    private fun recordingsDir(): File {
+    fun recordingsDir(): File {
         val base = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
         return File(base, "recordings").apply { mkdirs() }
+    }
+
+    fun listRecordings(): List<RecordingEntry> {
+        val dir = recordingsDir()
+        val files = dir.listFiles { f -> f.isFile && (f.name.endsWith(".ts", true) || f.name.endsWith(".mp4", true) || f.name.endsWith(".mkv", true)) }
+            ?: return emptyList()
+        return files
+            .sortedByDescending { it.lastModified() }
+            .map { f ->
+                val baseName = f.nameWithoutExtension
+                val cleanTitle = baseName
+                    .replace(Regex("_\\d{8}_\\d{6}$"), "")
+                    .replace('_', ' ')
+                    .trim()
+                    .ifBlank { baseName }
+                RecordingEntry(
+                    filePath = f.absolutePath,
+                    fileName = f.name,
+                    title = cleanTitle,
+                    sizeBytes = f.length().coerceAtLeast(0L),
+                    lastModifiedMs = f.lastModified()
+                )
+            }
+    }
+
+    fun deleteRecording(filePath: String): Boolean {
+        val f = File(filePath)
+        val ok = runCatching { f.exists() && f.delete() }.getOrDefault(false)
+        if (ok) {
+            flightRecorder.log("recorder", "REC_DELETED", "Kayıt silindi: ${f.name}")
+        }
+        return ok
     }
 
     fun buildOutputFile(channelTitle: String): File {

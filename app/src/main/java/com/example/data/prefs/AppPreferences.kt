@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -174,7 +175,11 @@ data class UserSettings(
     val playlistLocalMetaJson: String = "{}",
     val playlistOrderMigratedV1: Boolean = false,
     val localMediaJson: String = "[]",
-    val backgroundPlaybackEnabled: Boolean = false
+    val backgroundPlaybackEnabled: Boolean = false,
+    val autoRefreshEnabled: Boolean = false,
+    val autoRefreshIntervalHours: Int = 24,
+    val lastAutoRefreshAt: Long = 0L,
+    val parentalLockedCategories: Set<String> = emptySet()
 ) {
     val coloredRemoteMap: ColoredRemoteMap
         get() = ColoredRemoteMap.fromJson(coloredRemoteJson)
@@ -214,6 +219,10 @@ class AppPreferences(private val context: Context) {
         val PLAYLIST_ORDER_MIGRATED_V1 = booleanPreferencesKey("playlist_order_migrated_v1")
         val LOCAL_MEDIA_JSON = stringPreferencesKey("local_media_json")
         val BACKGROUND_PLAYBACK_ENABLED = booleanPreferencesKey("background_playback_enabled")
+        val AUTO_REFRESH_ENABLED = booleanPreferencesKey("auto_refresh_enabled")
+        val AUTO_REFRESH_INTERVAL_HOURS = intPreferencesKey("auto_refresh_interval_hours")
+        val LAST_AUTO_REFRESH_AT = longPreferencesKey("last_auto_refresh_at")
+        val PARENTAL_LOCKED_CATEGORIES = stringSetPreferencesKey("parental_locked_categories")
     }
 
     private fun readFrom(p: Preferences): UserSettings = UserSettings(
@@ -250,7 +259,11 @@ class AppPreferences(private val context: Context) {
         playlistLocalMetaJson = p[Keys.PLAYLIST_LOCAL_META_JSON] ?: "{}",
         playlistOrderMigratedV1 = p[Keys.PLAYLIST_ORDER_MIGRATED_V1] ?: false,
         localMediaJson = p[Keys.LOCAL_MEDIA_JSON] ?: "[]",
-        backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false
+        backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false,
+        autoRefreshEnabled = p[Keys.AUTO_REFRESH_ENABLED] ?: false,
+        autoRefreshIntervalHours = (p[Keys.AUTO_REFRESH_INTERVAL_HOURS] ?: 24).coerceIn(6, 168),
+        lastAutoRefreshAt = p[Keys.LAST_AUTO_REFRESH_AT] ?: 0L,
+        parentalLockedCategories = p[Keys.PARENTAL_LOCKED_CATEGORIES] ?: emptySet()
     )
 
     val settingsFlow: Flow<UserSettings> = context.appPrefsDataStore.data.map { readFrom(it) }
@@ -290,6 +303,10 @@ class AppPreferences(private val context: Context) {
             p[Keys.PLAYLIST_ORDER_MIGRATED_V1] = next.playlistOrderMigratedV1
             p[Keys.LOCAL_MEDIA_JSON] = next.localMediaJson
             p[Keys.BACKGROUND_PLAYBACK_ENABLED] = next.backgroundPlaybackEnabled
+            p[Keys.AUTO_REFRESH_ENABLED] = next.autoRefreshEnabled
+            p[Keys.AUTO_REFRESH_INTERVAL_HOURS] = next.autoRefreshIntervalHours
+            p[Keys.LAST_AUTO_REFRESH_AT] = next.lastAutoRefreshAt
+            p[Keys.PARENTAL_LOCKED_CATEGORIES] = next.parentalLockedCategories
         }
     }
 }

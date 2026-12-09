@@ -17,7 +17,8 @@ enum class DirectorySource(val key: String, val label: String) {
 enum class DirectoryScope(val key: String, val label: String) {
     ALL("all", "Tüm Kaynaklar"),
     SPLAYER("splayer", "Splayer"),
-    MASTERIPTV("masteriptv", "MasterIPTV")
+    MASTERIPTV("masteriptv", "MasterIPTV"),
+    CODED("coded", "Kodlular")
 }
 
 enum class SingleDiscoveryMode(val key: String, val label: String) {
@@ -69,7 +70,35 @@ data class DirectoryPanel(
     val userAgent: String = "",
     val isClosed: Boolean = false,
     val logoUrl: String = "",
-    val announcement: String = ""
+    val announcement: String = "",
+    val displayName: String = "",
+    val expireRaw: String = "",
+    val isExpired: Boolean = false,
+    val isUnlimitedExpire: Boolean = false,
+    val defaultAndroidPlayer: String = "",
+    val allowDownload: Boolean = false,
+    val canSelectDns: Boolean? = null,
+    val downloadUrl: String = "",
+    val links: Map<String, String> = emptyMap(),
+    val offersCount: Int = 0,
+    val notificationsCount: Int = 0,
+    val isZeroWeb: Boolean = false,
+    val isWeb: Boolean = false,
+    val hostsLimit: Int? = null
+) {
+    fun effectiveTitle(): String = displayName.ifBlank { panelName }
+}
+
+data class DirectoryStatsSummary(
+    val rawPanelCount: Int = 0,
+    val skippedNoHostsCount: Int = 0,
+    val uniquePanelCount: Int = 0,
+    val mergedOverlapCount: Int = 0,
+    val totalUniqueHostsCount: Int = 0,
+    val customUaCount: Int = 0,
+    val expiredPanelCount: Int = 0,
+    val closedPanelCount: Int = 0,
+    val codedPanelCount: Int = 0
 )
 
 data class DnsReachabilityResult(
@@ -249,7 +278,8 @@ object FirebaseDnsDirectory {
     fun panelNameKey(value: String): String =
         Normalizer.normalize(value.trim(), Normalizer.Form.NFC).lowercase(trLocale)
 
-    private fun readCleanMetaString(map: Map<*, *>, vararg keys: String): String {
+    private fun readCleanMetaString(map: Map<*, *>?, vararg keys: String): String {
+        if (map == null) return ""
         for (k in keys) {
             val raw = map[k]?.toString()?.trim().orEmpty()
             if (raw.isNotBlank() && !sentinelTokenRegex.matches(raw) && !raw.equals("none", true)) {
@@ -259,7 +289,8 @@ object FirebaseDnsDirectory {
         return ""
     }
 
-    private fun readMetaBoolean(map: Map<*, *>, vararg keys: String): Boolean {
+    private fun readMetaBooleanNullable(map: Map<*, *>?, vararg keys: String): Boolean? {
+        if (map == null) return null
         for (k in keys) {
             val v = map[k] ?: continue
             when (v) {
@@ -272,7 +303,42 @@ object FirebaseDnsDirectory {
                 }
             }
         }
-        return false
+        return null
+    }
+
+    private fun readMetaBoolean(map: Map<*, *>?, vararg keys: String): Boolean =
+        readMetaBooleanNullable(map, *keys) ?: false
+
+    fun extractRecordUserAgent(recMap: Map<*, *>): String {
+        val infoMap = (recMap["Information"] ?: recMap["information"]) as? Map<*, *>
+        return readCleanMetaString(infoMap, "user_agent", "userAgent", "UserAgent", "User-Agent", "ua")
+            .ifBlank { readCleanMetaString(recMap, "user_agent", "userAgent", "UserAgent", "User-Agent", "ua") }
+    }
+
+    fun extractRecordIsClosed(recMap: Map<*, *>): Boolean {
+        val infoMap = (recMap["Information"] ?: recMap["information"]) as? Map<*, *>
+        return readMetaBooleanNullable(infoMap, "isClosed", "is_closed", "closed")
+            ?: readMetaBoolean(recMap, "isClosed", "is_closed", "closed")
+    }
+
+    private fun extractRecordLinks(recMap: Map<*, *>): Map<String, String> {
+        val raw = (recMap["Links"] ?: recMap["links"]) as? Map<*, *> ?: return emptyMap()
+        val out = linkedMapOf<String, String>()
+        for ((k, v) in raw) {
+            val label = k?.toString()?.trim().orEmpty()
+            val value = v?.toString()?.trim().orEmpty()
+            if (label.isNotBlank() && value.isNotBlank() && !sentinelTokenRegex.matches(value)) {
+                out[label] = value
+            }
+        }
+        return out
+    }
+
+    private fun countContainerEntries(raw: Any?): Int = when (raw) {
+        is Map<*, *> -> raw.size
+        is List<*> -> raw.size
+        is String -> if (raw.isNotBlank() && !sentinelTokenRegex.matches(raw.trim())) 1 else 0
+        else -> 0
     }
 
     /**
@@ -339,16 +405,23 @@ object FirebaseDnsDirectory {
     fun validPanelHosts(values: Collection<String?>): List<String> =
         values.mapNotNull { canonicalPanelHost(it) }.distinct()
 
+    data class ParsedSourceResult(
+        val panels: List<DirectoryPanel>,
+        val rawCount: Int,
+        val skippedNoHostsCount: Int
+    )
+
     /**
      * Parses Firebase RTDB REST JSON responses:
      * - codesJson: `{ "0001": "Panel Adı", ... }` (empty `{}` for MasterIPTV)
-     * - serversJson: `{ "Panel Adı": { "Hosts": {...}, "user_agent": "...", "isClosed": false, ... }, ... }`
+     * - serversJson: `{ "Panel Adı": { "Hosts": {...}, "Information": { "user_agent": "...", "isClosed": "no", ... }, "expire": "...", "Links": {...}, ... } }`
      */
-    fun parseRtdbDirectoryJson(
+    fun parseRtdbDirectoryDetailed(
         baseUrl: String,
         codesJson: String,
-        serversJson: String
-    ): List<DirectoryPanel> {
+        serversJson: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ParsedSourceResult {
         val cleanBase = trimBase(baseUrl)
         val isMaster = cleanBase.equals(MASTERIPTV_SOURCE, ignoreCase = true)
         val sourceType = when {
@@ -357,37 +430,73 @@ object FirebaseDnsDirectory {
             else -> DirectorySource.CUSTOM
         }
 
-        val codesByPanel = linkedMapOf<String, MutableList<String>>()
+        val codesByExact = linkedMapOf<String, MutableList<String>>()
+        val codesByNorm = linkedMapOf<String, MutableList<String>>()
         if (!isMaster && codesJson.isNotBlank()) {
             val codesObj = SimpleJson.parse(codesJson) as? Map<*, *>
             codesObj?.forEach { (k, v) ->
                 val code = (k as? String)?.trim().orEmpty()
                 val pName = (v as? String)?.trim().orEmpty()
                 if (code.isNotBlank() && pName.isNotBlank()) {
-                    codesByPanel.getOrPut(pName) { mutableListOf() }.add(code)
+                    codesByExact.getOrPut(pName) { mutableListOf() }.add(code)
+                    codesByNorm.getOrPut(panelNameKey(pName)) { mutableListOf() }.add(code)
                 }
             }
         }
 
-        val serversObj = SimpleJson.parse(serversJson) as? Map<*, *> ?: return emptyList()
+        val serversObj = SimpleJson.parse(serversJson) as? Map<*, *>
+            ?: return ParsedSourceResult(emptyList(), 0, 0)
         val out = mutableListOf<DirectoryPanel>()
+        var rawCount = 0
+        var skippedNoHosts = 0
         for ((keyObj, recObj) in serversObj) {
             val panelName = (keyObj as? String)?.trim().orEmpty()
             if (panelName.isBlank()) continue
             val recMap = recObj as? Map<*, *> ?: continue
-            val hostsRaw = recMap["Hosts"] ?: recMap["hosts"] ?: continue
+            rawCount++
+            val hostsRaw = recMap["Hosts"] ?: recMap["hosts"]
             val rawValues: List<String?> = when (hostsRaw) {
                 is Map<*, *> -> hostsRaw.values.map { it as? String }
                 is List<*> -> hostsRaw.map { it as? String }
+                is String -> listOf(hostsRaw)
                 else -> emptyList()
             }
             val hosts = validPanelHosts(rawValues)
-            if (hosts.isEmpty()) continue
-            val userAgent = readCleanMetaString(recMap, "user_agent", "userAgent", "UserAgent", "User-Agent", "ua")
-            val isClosed = readMetaBoolean(recMap, "isClosed", "is_closed", "closed")
-            val logoUrl = readCleanMetaString(recMap, "logo", "Logo", "logoUrl", "icon")
-            val announcement = readCleanMetaString(recMap, "announcement", "Announcement", "notice", "message")
-            val realCodes = codesByPanel[panelName]?.distinct().orEmpty()
+            if (hosts.isEmpty()) {
+                skippedNoHosts++
+                continue
+            }
+            val infoMap = (recMap["Information"] ?: recMap["information"]) as? Map<*, *>
+            val userAgent = extractRecordUserAgent(recMap)
+            val isClosed = extractRecordIsClosed(recMap)
+            val displayName = readCleanMetaString(recMap, "Name", "name")
+            val logoUrl = readCleanMetaString(recMap, "Icon", "icon", "logo", "Logo", "logoUrl")
+            val announcement = readCleanMetaString(infoMap, "message", "announcement", "notice")
+                .ifBlank { readCleanMetaString(recMap, "announcement", "Announcement", "notice", "message") }
+            val expireRaw = readCleanMetaString(recMap, "expire", "exprie", "expireDate", "exp_date")
+                .ifBlank { readCleanMetaString(infoMap, "expire", "expireDate") }
+            val isUnlimitedExpire = PlaylistExpiry.isUnlimited(expireRaw)
+            val expireMs = if (isUnlimitedExpire) null else PlaylistExpiry.parseMs(expireRaw)
+            val isExpired = expireMs != null && expireMs < nowMs
+            val defaultAndroidPlayer = readCleanMetaString(recMap, "DefaultAndroidPlayer", "defaultAndroidPlayer")
+            val allowDownload = readMetaBoolean(recMap, "allowDownload")
+            val canSelectDns = readMetaBooleanNullable(infoMap, "can_select_dns", "canSelectDns")
+            val downloadUrl = readCleanMetaString(infoMap, "Download", "download")
+            val links = extractRecordLinks(recMap)
+            val offersCount = countContainerEntries(recMap["Offers"] ?: recMap["Offer"] ?: recMap["offers"])
+            val notificationsCount = countContainerEntries(recMap["notifications"] ?: recMap["Notifications"])
+            val isZeroWeb = readMetaBoolean(recMap, "isZeroWeb", "isZero")
+            val isWeb = readMetaBoolean(recMap, "isWeb")
+            val hostsLimit = recMap["hosts_limit"]?.toString()?.trim()?.toIntOrNull()
+
+            val normKey = panelNameKey(panelName)
+            val displayNormKey = if (displayName.isNotBlank()) panelNameKey(displayName) else ""
+            val realCodes = (
+                codesByExact[panelName].orEmpty() +
+                    codesByNorm[normKey].orEmpty() +
+                    (if (displayNormKey.isNotBlank()) codesByNorm[displayNormKey].orEmpty() else emptyList())
+                ).distinct()
+
             val origins = (realCodes.ifEmpty { listOf(null) }).map { rc ->
                 PanelOrigin(
                     source = sourceType,
@@ -404,7 +513,7 @@ object FirebaseDnsDirectory {
             out.add(
                 DirectoryPanel(
                     panelName = panelName,
-                    directoryKey = panelNameKey(panelName),
+                    directoryKey = normKey,
                     code = realCodes.firstOrNull().orEmpty(),
                     codes = realCodes,
                     hosts = hosts,
@@ -412,12 +521,36 @@ object FirebaseDnsDirectory {
                     userAgent = userAgent,
                     isClosed = isClosed,
                     logoUrl = logoUrl,
-                    announcement = announcement
+                    announcement = announcement,
+                    displayName = if (displayName.equals(panelName, ignoreCase = false)) "" else displayName,
+                    expireRaw = expireRaw,
+                    isExpired = isExpired,
+                    isUnlimitedExpire = isUnlimitedExpire,
+                    defaultAndroidPlayer = defaultAndroidPlayer,
+                    allowDownload = allowDownload,
+                    canSelectDns = canSelectDns,
+                    downloadUrl = downloadUrl,
+                    links = links,
+                    offersCount = offersCount,
+                    notificationsCount = notificationsCount,
+                    isZeroWeb = isZeroWeb,
+                    isWeb = isWeb,
+                    hostsLimit = hostsLimit
                 )
             )
         }
-        return out.sortedWith(compareBy({ panelNameKey(it.panelName) }, { it.code }))
+        return ParsedSourceResult(
+            panels = out.sortedWith(compareBy({ panelNameKey(it.panelName) }, { it.code })),
+            rawCount = rawCount,
+            skippedNoHostsCount = skippedNoHosts
+        )
     }
+
+    fun parseRtdbDirectoryJson(
+        baseUrl: String,
+        codesJson: String,
+        serversJson: String
+    ): List<DirectoryPanel> = parseRtdbDirectoryDetailed(baseUrl, codesJson, serversJson).panels
 
     /**
      * Merges panels across Splayer + MasterIPTV (and custom sources) using normalized Turkish panel key.
@@ -431,6 +564,24 @@ object FirebaseDnsDirectory {
                 .distinct()
             val hosts = validPanelHosts(prev?.hosts.orEmpty() + item.hosts)
             if (hosts.isEmpty()) continue
+            val mergedLinks = LinkedHashMap<String, String>().apply {
+                prev?.links?.let { putAll(it) }
+                item.links.forEach { (lk, lv) -> if (!containsKey(lk)) put(lk, lv) }
+            }
+            val mergedUnlimited = (prev?.isUnlimitedExpire == true) || item.isUnlimitedExpire
+            val mergedExpired = when {
+                mergedUnlimited -> false
+                prev == null -> item.isExpired
+                prev.expireRaw.isNotBlank() && !prev.isExpired -> false
+                item.expireRaw.isNotBlank() && !item.isExpired -> false
+                else -> prev.isExpired || item.isExpired
+            }
+            val mergedExpireRaw = when {
+                prev == null -> item.expireRaw
+                prev.expireRaw.isNotBlank() && !prev.isExpired -> prev.expireRaw
+                item.expireRaw.isNotBlank() && !item.isExpired -> item.expireRaw
+                else -> prev.expireRaw.ifBlank { item.expireRaw }
+            }
             merged[key] = DirectoryPanel(
                 panelName = prev?.panelName ?: item.panelName,
                 directoryKey = key,
@@ -441,38 +592,82 @@ object FirebaseDnsDirectory {
                 userAgent = prev?.userAgent?.ifBlank { item.userAgent } ?: item.userAgent,
                 isClosed = if (prev != null) (prev.isClosed && item.isClosed) else item.isClosed,
                 logoUrl = prev?.logoUrl?.ifBlank { item.logoUrl } ?: item.logoUrl,
-                announcement = prev?.announcement?.ifBlank { item.announcement } ?: item.announcement
+                announcement = prev?.announcement?.ifBlank { item.announcement } ?: item.announcement,
+                displayName = prev?.displayName?.ifBlank { item.displayName } ?: item.displayName,
+                expireRaw = mergedExpireRaw,
+                isExpired = mergedExpired,
+                isUnlimitedExpire = mergedUnlimited,
+                defaultAndroidPlayer = prev?.defaultAndroidPlayer?.ifBlank { item.defaultAndroidPlayer }
+                    ?: item.defaultAndroidPlayer,
+                allowDownload = (prev?.allowDownload == true) || item.allowDownload,
+                canSelectDns = prev?.canSelectDns ?: item.canSelectDns,
+                downloadUrl = prev?.downloadUrl?.ifBlank { item.downloadUrl } ?: item.downloadUrl,
+                links = mergedLinks,
+                offersCount = maxOf(prev?.offersCount ?: 0, item.offersCount),
+                notificationsCount = maxOf(prev?.notificationsCount ?: 0, item.notificationsCount),
+                isZeroWeb = (prev?.isZeroWeb == true) || item.isZeroWeb,
+                isWeb = (prev?.isWeb == true) || item.isWeb,
+                hostsLimit = prev?.hostsLimit ?: item.hostsLimit
             )
         }
         return merged.values.sortedBy { panelNameKey(it.panelName) }
     }
 
+    fun computeDirectoryStats(
+        rawResults: List<ParsedSourceResult>,
+        merged: List<DirectoryPanel>
+    ): DirectoryStatsSummary {
+        val rawTotal = rawResults.sumOf { it.rawCount }
+        val skippedNoHosts = rawResults.sumOf { it.skippedNoHostsCount }
+        val validRawTotal = rawResults.sumOf { it.panels.size }
+        val overlap = (validRawTotal - merged.size).coerceAtLeast(0)
+        return DirectoryStatsSummary(
+            rawPanelCount = rawTotal,
+            skippedNoHostsCount = skippedNoHosts,
+            uniquePanelCount = merged.size,
+            mergedOverlapCount = overlap,
+            totalUniqueHostsCount = merged.sumOf { it.hosts.size },
+            customUaCount = merged.count { it.userAgent.isNotBlank() },
+            expiredPanelCount = merged.count { it.isExpired },
+            closedPanelCount = merged.count { it.isClosed },
+            codedPanelCount = merged.count { it.codes.isNotEmpty() }
+        )
+    }
+
     /**
-     * Scope filter + multi-word Turkish search across panelName, codes, DNS hosts, and source labels.
+     * Scope filter + optional expired/custom-UA toggles + multi-word Turkish search across
+     * panelName, displayName, codes, DNS hosts, userAgent, and source labels.
      */
     fun filterDirectory(
         items: List<DirectoryPanel>,
         scope: DirectoryScope = DirectoryScope.ALL,
-        query: String = ""
+        query: String = "",
+        hideExpired: Boolean = false,
+        onlyWithUserAgent: Boolean = false
     ): List<DirectoryPanel> {
         val scoped = items.mapNotNull { item ->
-            if (scope == DirectoryScope.ALL || item.sources.isEmpty()) {
-                item
-            } else {
-                val want = if (scope == DirectoryScope.SPLAYER) DirectorySource.SPLAYER else DirectorySource.MASTERIPTV
-                val filteredSources = item.sources.filter {
-                    it.source == want || (want == DirectorySource.SPLAYER && it.source == DirectorySource.CUSTOM)
+            if (hideExpired && item.isExpired) return@mapNotNull null
+            if (onlyWithUserAgent && item.userAgent.isBlank()) return@mapNotNull null
+            when (scope) {
+                DirectoryScope.ALL -> item
+                DirectoryScope.CODED -> if (item.codes.isNotEmpty()) item else null
+                DirectoryScope.SPLAYER, DirectoryScope.MASTERIPTV -> {
+                    if (item.sources.isEmpty()) return@mapNotNull item
+                    val want = if (scope == DirectoryScope.SPLAYER) DirectorySource.SPLAYER else DirectorySource.MASTERIPTV
+                    val filteredSources = item.sources.filter {
+                        it.source == want || (want == DirectorySource.SPLAYER && it.source == DirectorySource.CUSTOM)
+                    }
+                    if (filteredSources.isEmpty()) return@mapNotNull null
+                    val hosts = validPanelHosts(filteredSources.flatMap { it.hosts })
+                    if (hosts.isEmpty()) return@mapNotNull null
+                    val codes = filteredSources.mapNotNull { it.realCode }.distinct()
+                    item.copy(
+                        code = codes.firstOrNull().orEmpty(),
+                        codes = codes,
+                        hosts = hosts,
+                        sources = filteredSources
+                    )
                 }
-                if (filteredSources.isEmpty()) return@mapNotNull null
-                val hosts = validPanelHosts(filteredSources.flatMap { it.hosts })
-                if (hosts.isEmpty()) return@mapNotNull null
-                val codes = filteredSources.mapNotNull { it.realCode }.distinct()
-                item.copy(
-                    code = codes.firstOrNull().orEmpty(),
-                    codes = codes,
-                    hosts = hosts,
-                    sources = filteredSources
-                )
             }
         }
         val cleanQ = panelNameKey(query)
@@ -481,8 +676,10 @@ object FirebaseDnsDirectory {
         return scoped.filter { p ->
             val hay = buildString {
                 append(p.panelName).append(' ')
+                if (p.displayName.isNotBlank()) append(p.displayName).append(' ')
                 p.codes.forEach { append(it).append(' ') }
                 p.hosts.forEach { append(it).append(' ') }
+                if (p.userAgent.isNotBlank()) append(p.userAgent).append(' ')
                 p.sources.forEach { append(it.source.key).append(' ') }
             }.let { panelNameKey(it) }
             terms.all { hay.contains(it) }

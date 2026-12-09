@@ -655,7 +655,8 @@ fun BulkXtreamScanForm(
     val context = LocalContext.current
 
     var rawInput by remember { mutableStateOf("") }
-    var selectedPanelCode by remember { mutableStateOf("") }
+    var panelQuery by remember { mutableStateOf("") }
+    var selectedPanelKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var concurrency by remember { mutableFloatStateOf(12f) }
     var timeoutSec by remember { mutableFloatStateOf(8f) }
     var useProxyPool by remember { mutableStateOf(false) }
@@ -728,26 +729,60 @@ fun BulkXtreamScanForm(
         }
 
         if (parseSummary.firebaseLookupCount > 0) {
+            val matchedDir = remember(firebaseDirectory, panelQuery) {
+                com.example.data.iptv.FirebaseDnsDirectory.filterDirectory(
+                    items = firebaseDirectory,
+                    scope = com.example.data.iptv.DirectoryScope.ALL,
+                    query = panelQuery
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Sunucusuz hesaplar için Firebase Paneli (${firebaseDirectory.size})", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                Text(
+                    "Sunucusuz hesaplar için Firebase Paneli (${firebaseDirectory.size} • seçili ${if (selectedPanelKeys.isEmpty()) "Tümü" else selectedPanelKeys.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.textSecondary,
+                    modifier = Modifier.weight(1f)
+                )
                 OutlinedButton(onClick = { onLoadFirebaseDirectory(true) }) { Text("Rehberi Yenile") }
             }
             if (firebaseDirectory.isNotEmpty()) {
+                OutlinedTextField(
+                    value = panelQuery,
+                    onValueChange = { panelQuery = it },
+                    label = { Text("Panel adı, kod veya DNS filtrele") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     FilterChip(
-                        selected = selectedPanelCode.isBlank(),
-                        onClick = { selectedPanelCode = "" },
+                        selected = selectedPanelKeys.isEmpty(),
+                        onClick = { selectedPanelKeys = emptySet() },
                         label = { Text("Otomatik (Tümü)") }
                     )
-                    firebaseDirectory.take(12).forEach { p ->
+                    OutlinedButton(
+                        onClick = { selectedPanelKeys = matchedDir.map { it.directoryKey }.toSet() }
+                    ) {
+                        Text("Eşleşen Tümünü Seç (${matchedDir.size})")
+                    }
+                    if (selectedPanelKeys.isNotEmpty()) {
+                        OutlinedButton(onClick = { selectedPanelKeys = emptySet() }) {
+                            Text("Temizle")
+                        }
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    matchedDir.take(24).forEach { p ->
+                        val isSel = p.directoryKey in selectedPanelKeys
                         FilterChip(
-                            selected = selectedPanelCode == p.code,
-                            onClick = { selectedPanelCode = if (selectedPanelCode == p.code) "" else p.code },
-                            label = { Text("${p.panelName} (${p.hosts.size})") }
+                            selected = isSel,
+                            onClick = {
+                                selectedPanelKeys = if (isSel) selectedPanelKeys - p.directoryKey else selectedPanelKeys + p.directoryKey
+                            },
+                            label = { Text("${p.effectiveTitle()} (${p.hosts.size})") }
                         )
                     }
                 }
@@ -775,8 +810,11 @@ fun BulkXtreamScanForm(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = {
-                    val hostsOverride = if (selectedPanelCode.isNotBlank()) {
-                        firebaseDirectory.firstOrNull { it.code == selectedPanelCode }?.hosts.orEmpty()
+                    val hostsOverride = if (selectedPanelKeys.isNotEmpty()) {
+                        firebaseDirectory
+                            .filter { it.directoryKey in selectedPanelKeys }
+                            .flatMap { it.hosts }
+                            .distinct()
                     } else emptyList()
                     onStartScan(
                         parseSummary.candidates,

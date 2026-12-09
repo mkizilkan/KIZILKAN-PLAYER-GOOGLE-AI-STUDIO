@@ -48,6 +48,7 @@ import com.example.data.iptv.CatalogRepository
 import com.example.data.iptv.DirectoryPanel
 import com.example.data.iptv.DirectoryScope
 import com.example.data.iptv.DirectorySource
+import com.example.data.iptv.DirectoryStatsSummary
 import com.example.data.iptv.DiscoveryProgress
 import com.example.data.iptv.DuplicateAccountGroup
 import com.example.data.iptv.FirebaseDnsClient
@@ -75,6 +76,7 @@ import com.example.data.prefs.AspectRatioMode
 import com.example.data.prefs.BufferProfile
 import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
+import com.example.data.prefs.ParentalPolicy
 import com.example.data.prefs.PreferredEngine
 import com.example.data.prefs.TimeshiftMode
 import com.example.data.prefs.TvLayoutMode
@@ -91,6 +93,7 @@ import com.example.data.security.ProfileSecurityManager
 import com.example.player.ExternalPlayerLauncher
 import com.example.player.PlaybackCoordinator
 import com.example.player.PlaybackRequest
+import com.example.player.RecordingEntry
 import com.example.util.ShortcutHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -106,6 +109,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -172,13 +176,18 @@ data class CatalogUiState(
     val driveTransferFiles: List<DriveBackupFile> = emptyList(),
     val isDriveBusy: Boolean = false,
     val firebaseDirectory: List<DirectoryPanel> = emptyList(),
+    val firebaseDirectoryStats: DirectoryStatsSummary? = null,
     val isLoadingFirebaseDirectory: Boolean = false,
     val isFirebaseDiscovering: Boolean = false,
     val firebaseDiscoveryProgress: DiscoveryProgress? = null,
     val firebaseXtreamMatches: List<XtreamDiscoveryMatch> = emptyList(),
     val firebaseStbMatches: List<StbDiscoveryMatch> = emptyList(),
     val pendingDuplicateAdd: PendingDuplicateAdd? = null,
-    val dbMigrationError: String? = null
+    val dbMigrationError: String? = null,
+    val isRefreshingAll: Boolean = false,
+    val refreshAllStatus: String = "",
+    val recordings: List<RecordingEntry> = emptyList(),
+    val availableParentalCategories: List<String> = emptyList()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -288,6 +297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var linkTestJob: Job? = null
     private var bulkMagJob: Job? = null
     private var bulkXtreamJob: Job? = null
+    private var refreshAllJob: Job? = null
     private var digitClearJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var previousLiveRequest: PlaybackRequest? = null
@@ -296,6 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var playbackActiveCategory: String = ""
     private var localMediaHydrated = false
     private var orderBootstrapChecked = false
+    private var autoRefreshChecked = false
 
     init {
         KeepAlive.onTimeoutHook = { fgsType ->
@@ -305,11 +316,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeInitialSelection()
         hydrateLocalMediaFromPrefs()
         bootstrapPlaylistOrderOnce()
+        loadRecordings()
+        checkAutoRefreshOnStartup()
         viewModelScope.launch {
             settings.collect { st ->
                 playbackCoordinator.setBackgroundPlaybackEnabled(st.backgroundPlaybackEnabled)
                 if (st.tvLastFocusKey.isNotBlank()) {
                     tvFocusMemory.seed(TvFocusMemoryStore.SCOPE_TV_CHANNELS, st.tvLastFocusKey)
+                }
+            }
+        }
+    }
+
+    private fun checkAutoRefreshOnStartup() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (autoRefreshChecked) return@launch
+            autoRefreshChecked = true
+            delay(3_000L)
+            val st = prefs.settingsFlow.first()
+            if (!st.autoRefreshEnabled) return@launch
+            val intervalMs = st.autoRefreshIntervalHours.coerceIn(1, 168) * 3_600_000L
+            val now = System.currentTimeMillis()
+            if (now - st.lastAutoRefreshAt >= intervalMs) {
+                val all = db.playlistDao().getAll().filter { it.source != "m3u_file" }
+                if (all.isNotEmpty()) {
+                    refreshAllPlaylists()
                 }
             }
         }
@@ -324,6 +355,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (ise: IllegalStateException) {
                 // H3: Surface Room migration error gracefully without deleting user data
+                android.util.Log.e("KizilkanDB", "DB_MIGRATION_FAILED: ${ise.message}", ise)
+                runCatching {
+                    flightRecorder.log("database", "DB_MIGRATION_FAILED", ise.message ?: "Veritabanı sürüm uyumsuzluğu", "ERROR")
+                }
                 _catalogState.update {
                     it.copy(dbMigrationError = ise.message ?: "Veritabanı sürüm uyumsuzluğu algılandı.")
                 }
@@ -589,10 +624,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val renamedItems = overrides.filter { it.targetType == "item" && it.customName.isNotBlank() }.associate { it.targetKey to it.customName }
 
             val cats = db.mediaItemDao().getCategories(playlistId, kind)
-            val blocked = getBlockedKeywords()
+            val allPlaylistCategories = runCatching { db.mediaItemDao().getAllCategoryNames(playlistId) }.getOrDefault(emptyList())
+            val st = settings.value
             val visibleCats = cats
                 .filterNot { hiddenCats.contains(it.categoryName) }
-                .filterNot { blocked.isNotEmpty() && isBlockedText(it.categoryName, blocked) }
+                .filterNot { isCategoryParentallyBlocked(it.categoryName, st) }
             val items = if (categoryName.isBlank()) {
                 db.mediaItemDao().getItems(playlistId, kind, limit = 500)
             } else {
@@ -600,7 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val visibleItems = items
                 .filterNot { hiddenCats.contains(it.categoryName) || hiddenItems.contains("${it.kind}:${it.itemId}") }
-                .filterNot { blocked.isNotEmpty() && isBlockedText("${it.categoryName} ${it.name}", blocked) }
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
                 .map { item -> renamedItems["${item.kind}:${item.itemId}"]?.let { custom -> item.copy(name = custom) } ?: item }
             val nowNext = if (kind == "live") {
                 catalogRepo.epgRepository.getNowNextMap(playlistId, visibleItems.take(150).map { it.epgChannelId.ifBlank { it.itemId } })
@@ -611,6 +647,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     categories = visibleCats,
                     items = visibleItems,
                     nowNextMap = nowNext,
+                    availableParentalCategories = allPlaylistCategories,
                     isLoadingItems = false
                 )
             }
@@ -626,7 +663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val hiddenItems = overrides.filter { it.targetType == "item" && it.isHidden }.map { it.targetKey }.toSet()
             val renamedItems = overrides.filter { it.targetType == "item" && it.customName.isNotBlank() }.associate { it.targetKey to it.customName }
 
-            val blocked = getBlockedKeywords()
+            val st = settings.value
             val items = when {
                 categoryName.startsWith(CUSTOM_GROUP_PREFIX) -> {
                     val gid = categoryName.removePrefix(CUSTOM_GROUP_PREFIX)
@@ -638,7 +675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val visibleItems = items
                 .filterNot { hiddenCats.contains(it.categoryName) || hiddenItems.contains("${it.kind}:${it.itemId}") }
-                .filterNot { blocked.isNotEmpty() && isBlockedText("${it.categoryName} ${it.name}", blocked) }
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
                 .map { item -> renamedItems["${item.kind}:${item.itemId}"]?.let { custom -> item.copy(name = custom) } ?: item }
             val nowNext = if (kind == "live") {
                 catalogRepo.epgRepository.getNowNextMap(playlistId, visibleItems.take(150).map { it.epgChannelId.ifBlank { it.itemId } })
@@ -665,7 +702,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
+            val st = settings.value
             val hits = db.mediaItemDao().globalSearch(normalized, limit = 150)
+                .filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
             _catalogState.update { it.copy(searchResults = hits) }
         }
     }
@@ -673,8 +712,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Playback & Zapping ---
 
     fun playMediaItem(item: MediaItemEntity, bypassParental: Boolean = false) {
-        val blocked = getBlockedKeywords()
-        if (!bypassParental && settings.value.parentalEnabled && isBlockedText("${item.categoryName} ${item.name}", blocked)) {
+        val st = settings.value
+        if (!bypassParental && isItemParentallyBlocked(item.name, item.categoryName, st)) {
             _catalogState.update {
                 it.copy(pendingPinAction = { playMediaItem(item, bypassParental = true) })
             }
@@ -1080,11 +1119,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 onAppendBackupDns = {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         val updated = mergeManager.appendBackupDnsToExisting(dup.id, host)
-                                        if (updated != null) {
-                                            selectPlaylist(updated.id)
-                                            showToast("Yedek DNS mevcut hesaba (${updated.name}) eklendi.")
-                                            launch(Dispatchers.Main) { onComplete() }
-                                        }
+                                        selectPlaylist(updated.id)
+                                        showToast("Yedek DNS mevcut hesaba (${updated.name}) eklendi.")
+                                        launch(Dispatchers.Main) { onComplete() }
                                     }
                                 },
                                 onAddSeparately = {
@@ -1201,11 +1238,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 onAppendBackupDns = {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         val updated = mergeManager.appendBackupDnsToExisting(dup.id, portal)
-                                        if (updated != null) {
-                                            selectPlaylist(updated.id)
-                                            showToast("Yedek portal mevcut MAG hesabına (${updated.name}) eklendi.")
-                                            launch(Dispatchers.Main) { onComplete() }
-                                        }
+                                        selectPlaylist(updated.id)
+                                        showToast("Yedek portal mevcut MAG hesabına (${updated.name}) eklendi.")
+                                        launch(Dispatchers.Main) { onComplete() }
                                     }
                                 },
                                 onAddSeparately = {
@@ -1270,6 +1305,180 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> showToast("Yerel dosya listeleri yeniden seçilerek güncellenir.")
         }
     }
+
+    /**
+     * A3: Sequentially refreshes every remote playlist (Xtream / M3U URL / MAG) with KeepAlive protection.
+     */
+    fun refreshAllPlaylists() {
+        if (refreshAllJob?.isActive == true) {
+            showToast("Tüm listeler zaten güncelleniyor…")
+            return
+        }
+        refreshAllJob = viewModelScope.launch(Dispatchers.IO) {
+            val targets = db.playlistDao().getAll().filter { it.source != "m3u_file" }
+            if (targets.isEmpty()) {
+                showToast("Güncellenecek çevrimiçi liste bulunamadı.")
+                return@launch
+            }
+            KeepAlive.acquire(getApplication(), "Tüm listeler güncelleniyor (${targets.size})…")
+            _catalogState.update { it.copy(isRefreshingAll = true, refreshAllStatus = "Başlatılıyor (0/${targets.size})…") }
+            var okCount = 0
+            var failCount = 0
+            try {
+                targets.forEachIndexed { idx, pl ->
+                    val stepLabel = "Güncelleniyor (${idx + 1}/${targets.size}): ${pl.name}"
+                    _catalogState.update { it.copy(refreshAllStatus = stepLabel) }
+                    KeepAlive.update(getApplication(), stepLabel)
+                    val backups = HttpClients.parseStringList(pl.backupHostsJson)
+                    val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
+                    val res = runCatching {
+                        when (pl.source) {
+                            "xtream" -> catalogRepo.addOrRefreshXtream(
+                                existingId = pl.id,
+                                name = pl.name,
+                                host = pl.url,
+                                username = pl.username,
+                                password = pl.password,
+                                backupHosts = backups,
+                                customHeaders = headers,
+                                epgUrl = pl.epgUrl,
+                                onProgress = {}
+                            )
+                            "m3u_url" -> catalogRepo.addOrRefreshM3uUrl(
+                                existingId = pl.id,
+                                name = pl.name,
+                                url = pl.url,
+                                backupHosts = backups,
+                                customHeaders = headers,
+                                epgUrl = pl.epgUrl,
+                                onProgress = {}
+                            )
+                            "stalker" -> {
+                                val (updatedPl, session) = catalogRepo.addOrRefreshStalkerLiveFirst(
+                                    existingId = pl.id,
+                                    name = pl.name,
+                                    portal = pl.stalkerPortal,
+                                    mac = pl.stalkerMac,
+                                    profile = pl.stalkerProfile,
+                                    backupPortals = backups,
+                                    onProgress = {}
+                                )
+                                launchStalkerEnrichment(updatedPl.id, session)
+                            }
+                        }
+                    }
+                    if (res.isSuccess) okCount++ else failCount++
+                }
+                prefs.update { it.copy(lastAutoRefreshAt = System.currentTimeMillis()) }
+                val activeId = _catalogState.value.activePlaylistId
+                if (activeId.isNotBlank()) {
+                    loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+                }
+                showToast(
+                    if (failCount == 0) "Tüm listeler güncellendi ($okCount/${targets.size})."
+                    else "$okCount liste güncellendi, $failCount liste hata verdi."
+                )
+            } finally {
+                KeepAlive.release(getApplication())
+                _catalogState.update { it.copy(isRefreshingAll = false, refreshAllStatus = "") }
+            }
+        }
+    }
+
+    fun cancelRefreshAll() {
+        refreshAllJob?.cancel()
+        refreshAllJob = null
+        _catalogState.update { it.copy(isRefreshingAll = false, refreshAllStatus = "") }
+        showToast("Toplu yenileme durduruldu.")
+    }
+
+    fun setAutoRefresh(enabled: Boolean, intervalHours: Int) {
+        val clamped = intervalHours.coerceIn(1, 168)
+        viewModelScope.launch {
+            prefs.update { it.copy(autoRefreshEnabled = enabled, autoRefreshIntervalHours = clamped) }
+            showToast(if (enabled) "Otomatik yenileme açık (her $clamped saatte bir)." else "Otomatik yenileme kapatıldı.")
+        }
+    }
+
+    // --- A5: Recordings (Kayıtlarım) ---
+
+    fun loadRecordings() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = playbackCoordinator.streamRecorder.listRecordings()
+            _catalogState.update { it.copy(recordings = list) }
+        }
+    }
+
+    fun playRecording(entry: RecordingEntry) {
+        val file = File(entry.filePath)
+        if (!file.exists()) {
+            showToast("Kayıt dosyası bulunamadı.")
+            loadRecordings()
+            return
+        }
+        val uri = Uri.fromFile(file)
+        val req = PlaybackRequest(
+            playlistId = "recordings",
+            kind = "recording",
+            itemId = entry.filePath,
+            title = entry.title,
+            subtitle = "Canlı Kayıt (${entry.fileName})",
+            streamUrl = uri.toString(),
+            isLive = false,
+            localUri = uri
+        )
+        launchPlayback(req, "Kayıtlarım")
+    }
+
+    fun deleteRecording(entry: RecordingEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = playbackCoordinator.streamRecorder.deleteRecording(entry.filePath)
+            loadRecordings()
+            showToast(if (deleted) "Kayıt silindi: ${entry.title}" else "Kayıt silinemedi.")
+        }
+    }
+
+    // --- A1: Quick Connection Test for Account Info Card ---
+
+    suspend fun testPlaylistConnection(pl: PlaylistEntity): Pair<Boolean, String> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val start = System.currentTimeMillis()
+            val headers = HttpClients.parseHeadersMap(pl.customHeadersJson)
+            runCatching {
+                when (pl.source) {
+                    "xtream" -> {
+                        val auth = XtreamClient.authenticate(pl.url, pl.username, pl.password, headers)
+                        val ms = System.currentTimeMillis() - start
+                        val status = auth.status.ifBlank { "Active" }
+                        true to "Bağlantı başarılı (${ms} ms) • Durum: $status • Aktif: ${auth.activeConnections}/${auth.maxConnections}"
+                    }
+                    "stalker" -> {
+                        val session = StalkerClient.handshake(pl.stalkerPortal, pl.stalkerMac, pl.stalkerProfile.ifBlank { "MAG254" })
+                        val ms = System.currentTimeMillis() - start
+                        true to "MAG el sıkışma başarılı (${ms} ms) • Durum: ${session.accountStatus.ifBlank { "Aktif" }}"
+                    }
+                    "m3u_url" -> {
+                        val req = okhttp3.Request.Builder()
+                            .url(pl.url)
+                            .header("User-Agent", headers["User-Agent"] ?: HttpClients.DEFAULT_UA)
+                            .head()
+                            .build()
+                        HttpClients.apiClient.newCall(req).execute().use { resp ->
+                            val ms = System.currentTimeMillis() - start
+                            if (resp.isSuccessful || resp.code in 200..399) {
+                                true to "M3U sunucusu yanıt verdi (HTTP ${resp.code}, ${ms} ms)"
+                            } else {
+                                false to "M3U yanıt hatası: HTTP ${resp.code} (${ms} ms)"
+                            }
+                        }
+                    }
+                    else -> true to "Yerel dosya listesi çevrimdışı kullanıma hazır."
+                }
+            }.getOrElse { err ->
+                val ms = System.currentTimeMillis() - start
+                false to "Bağlantı başarısız (${ms} ms): ${err.message ?: "Yanıt yok"}"
+            }
+        }
 
     fun savePlaylistEdits(updated: PlaylistEntity) {
         viewModelScope.launch {
@@ -1749,7 +1958,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     parentalBlockedKeywords = keywords
                 )
             }
+            val activeId = _catalogState.value.activePlaylistId
+            if (activeId.isNotBlank()) {
+                loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+            }
             showToast("Ebeveyn kilidi güncellendi")
+        }
+    }
+
+    fun toggleParentalLockedCategory(categoryName: String) {
+        val clean = categoryName.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            prefs.update { cur ->
+                val next = if (cur.parentalLockedCategories.any { it.equals(clean, ignoreCase = true) }) {
+                    cur.parentalLockedCategories.filterNot { it.equals(clean, ignoreCase = true) }.toSet()
+                } else {
+                    cur.parentalLockedCategories + clean
+                }
+                cur.copy(parentalLockedCategories = next)
+            }
+            val activeId = _catalogState.value.activePlaylistId
+            if (activeId.isNotBlank()) {
+                loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+            }
+        }
+    }
+
+    fun clearParentalLockedCategories() {
+        viewModelScope.launch {
+            prefs.update { it.copy(parentalLockedCategories = emptySet()) }
+            val activeId = _catalogState.value.activePlaylistId
+            if (activeId.isNotBlank()) {
+                loadCategoriesAndItems(activeId, _catalogState.value.selectedSection, "")
+            }
+            showToast("Tüm kilitli kategoriler temizlendi.")
         }
     }
 
@@ -1808,19 +2051,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun libraryKey(playlistId: String, kind: String, itemId: String): String =
         "${settings.value.activeProfileId}|$playlistId|$kind|$itemId"
 
-    private fun getBlockedKeywords(): List<String> {
-        if (!settings.value.parentalEnabled) return emptyList()
-        return settings.value.parentalBlockedKeywords
-            .split(',', ';')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-    }
+    private fun isCategoryParentallyBlocked(categoryName: String, st: UserSettings): Boolean =
+        ParentalPolicy.isCategoryBlocked(
+            categoryName = categoryName,
+            parentalEnabled = st.parentalEnabled,
+            blockedKeywordsRaw = st.parentalBlockedKeywords,
+            lockedCategories = st.parentalLockedCategories
+        )
 
-    private fun isBlockedText(text: String, keywords: List<String>): Boolean {
-        if (keywords.isEmpty()) return false
-        val lower = text.lowercase()
-        return keywords.any { lower.contains(it) }
-    }
+    private fun isItemParentallyBlocked(itemName: String, categoryName: String, st: UserSettings): Boolean =
+        ParentalPolicy.isItemBlocked(
+            itemName = itemName,
+            categoryName = categoryName,
+            parentalEnabled = st.parentalEnabled,
+            blockedKeywordsRaw = st.parentalBlockedKeywords,
+            lockedCategories = st.parentalLockedCategories
+        )
 
     // --- Phase 3: Custom Groups, Channel Menu, Multi-View, Catch-up Archive, Welcome, Colored Remote, Google Drive ---
 
@@ -1925,7 +2171,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun queryMultiViewChannels(allPlaylists: Boolean, rawQuery: String): List<MediaItemEntity> {
         val normalized = SearchNormalizer.normalize(rawQuery)
-        val blocked = getBlockedKeywords()
+        val st = settings.value
         val list = kotlinx.coroutines.withContext(Dispatchers.IO) {
             if (allPlaylists) {
                 db.mediaItemDao().queryAllLiveChannels(normalized, limit = 250)
@@ -1936,7 +2182,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 else db.mediaItemDao().searchItems(plId, "live", "", normalized, limit = 250)
             }
         }
-        return list.filterNot { blocked.isNotEmpty() && isBlockedText("${it.categoryName} ${it.name}", blocked) }
+        return list.filterNot { isItemParentallyBlocked(it.name, it.categoryName, st) }
     }
 
     suspend fun resolveMultiViewSlot(item: MediaItemEntity): MultiViewSlotData? {
@@ -2312,9 +2558,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _catalogState.update { it.copy(isLoadingFirebaseDirectory = true) }
             runCatching {
                 val src = settings.value.firebaseCodeSourceUrl
-                FirebaseDnsClient.fetchPanelDirectory(getApplication(), src, forceRefresh)
-            }.onSuccess { list ->
-                _catalogState.update { it.copy(firebaseDirectory = list, isLoadingFirebaseDirectory = false) }
+                FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), src, forceRefresh)
+            }.onSuccess { (list, stats) ->
+                _catalogState.update {
+                    it.copy(
+                        firebaseDirectory = list,
+                        firebaseDirectoryStats = stats,
+                        isLoadingFirebaseDirectory = false
+                    )
+                }
             }.onFailure { err ->
                 _catalogState.update { it.copy(isLoadingFirebaseDirectory = false) }
                 showToast("Firebase rehberi yüklenemedi: ${err.message}")
@@ -2343,7 +2595,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mode: SingleDiscoveryMode,
         scope: DirectoryScope,
         panelCode: String,
-        selectedPanel: DirectoryPanel?,
+        selectedPanels: List<DirectoryPanel>,
         selectedHostsOverride: List<String>?,
         username: String,
         password: String,
@@ -2364,9 +2616,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val targetPanels: List<DirectoryPanel> = when (mode) {
                     SingleDiscoveryMode.CODE -> {
                         val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            runCatching { FirebaseDnsClient.fetchPanelDirectory(getApplication(), srcUrl, false) }.getOrDefault(emptyList())
+                            runCatching {
+                                val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                                _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                                list
+                            }.getOrDefault(emptyList())
                         }
-                        if (dir.isNotEmpty()) _catalogState.update { it.copy(firebaseDirectory = dir) }
                         val wanted = FirebaseDnsDirectory.panelNameKey(panelCode)
                         val foundInDir = dir.firstOrNull { p ->
                             p.codes.any { FirebaseDnsDirectory.panelNameKey(it) == wanted }
@@ -2375,7 +2630,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             listOf(foundInDir)
                         } else {
                             val pName = FirebaseDnsClient.resolvePanelName(srcUrl, panelCode)
-                            val hosts = FirebaseDnsClient.resolveHosts(srcUrl, pName)
+                            val (hosts, ua) = FirebaseDnsClient.resolvePanelRecordMeta(srcUrl, pName)
                             listOf(
                                 DirectoryPanel(
                                     panelName = pName,
@@ -2383,21 +2638,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     code = panelCode.trim(),
                                     codes = listOf(panelCode.trim()),
                                     hosts = hosts,
+                                    userAgent = ua,
                                     sources = listOf(PanelOrigin(DirectorySource.SPLAYER, srcUrl, pName, panelCode.trim(), hosts))
                                 )
                             )
                         }
                     }
                     SingleDiscoveryMode.DIRECTORY -> {
-                        val panel = selectedPanel ?: throw IllegalArgumentException("Lütfen rehberden bir panel seçin.")
-                        val hosts = selectedHostsOverride?.takeIf { it.isNotEmpty() } ?: panel.hosts
-                        listOf(panel.copy(hosts = hosts))
+                        if (selectedPanels.isEmpty()) throw IllegalArgumentException("Lütfen rehberden en az bir panel seçin.")
+                        if (selectedPanels.size == 1 && !selectedHostsOverride.isNullOrEmpty()) {
+                            listOf(selectedPanels.first().copy(hosts = selectedHostsOverride))
+                        } else {
+                            selectedPanels
+                        }
                     }
                     SingleDiscoveryMode.AUTO -> {
                         val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            FirebaseDnsClient.fetchPanelDirectory(getApplication(), srcUrl, false)
+                            val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                            _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                            list
                         }
-                        _catalogState.update { it.copy(firebaseDirectory = dir) }
                         FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                     }
                 }
@@ -2453,7 +2713,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mode: StbAddMode,
         scope: DirectoryScope,
         panelCode: String,
-        selectedPanel: DirectoryPanel?,
+        selectedPanels: List<DirectoryPanel>,
         selectedHostsOverride: List<String>?,
         macAddress: String,
         profile: String,
@@ -2474,9 +2734,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val targetPanels: List<DirectoryPanel> = when (mode) {
                     StbAddMode.CODE -> {
                         val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            runCatching { FirebaseDnsClient.fetchPanelDirectory(getApplication(), srcUrl, false) }.getOrDefault(emptyList())
+                            runCatching {
+                                val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                                _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                                list
+                            }.getOrDefault(emptyList())
                         }
-                        if (dir.isNotEmpty()) _catalogState.update { it.copy(firebaseDirectory = dir) }
                         val wanted = FirebaseDnsDirectory.panelNameKey(panelCode)
                         val foundInDir = dir.firstOrNull { p ->
                             p.codes.any { FirebaseDnsDirectory.panelNameKey(it) == wanted }
@@ -2485,7 +2748,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             listOf(foundInDir)
                         } else {
                             val pName = FirebaseDnsClient.resolvePanelName(srcUrl, panelCode)
-                            val hosts = FirebaseDnsClient.resolveHosts(srcUrl, pName)
+                            val (hosts, ua) = FirebaseDnsClient.resolvePanelRecordMeta(srcUrl, pName)
                             listOf(
                                 DirectoryPanel(
                                     panelName = pName,
@@ -2493,21 +2756,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     code = panelCode.trim(),
                                     codes = listOf(panelCode.trim()),
                                     hosts = hosts,
+                                    userAgent = ua,
                                     sources = listOf(PanelOrigin(DirectorySource.SPLAYER, srcUrl, pName, panelCode.trim(), hosts))
                                 )
                             )
                         }
                     }
                     StbAddMode.DIRECTORY -> {
-                        val panel = selectedPanel ?: throw IllegalArgumentException("Lütfen rehberden bir panel seçin.")
-                        val hosts = selectedHostsOverride?.takeIf { it.isNotEmpty() } ?: panel.hosts
-                        listOf(panel.copy(hosts = hosts))
+                        if (selectedPanels.isEmpty()) throw IllegalArgumentException("Lütfen rehberden en az bir panel seçin.")
+                        if (selectedPanels.size == 1 && !selectedHostsOverride.isNullOrEmpty()) {
+                            listOf(selectedPanels.first().copy(hosts = selectedHostsOverride))
+                        } else {
+                            selectedPanels
+                        }
                     }
                     StbAddMode.AUTO -> {
                         val dir = _catalogState.value.firebaseDirectory.ifEmpty {
-                            FirebaseDnsClient.fetchPanelDirectory(getApplication(), srcUrl, false)
+                            val (list, stats) = FirebaseDnsClient.fetchPanelDirectoryWithStats(getApplication(), srcUrl, false)
+                            _catalogState.update { it.copy(firebaseDirectory = list, firebaseDirectoryStats = stats) }
+                            list
                         }
-                        _catalogState.update { it.copy(firebaseDirectory = dir) }
                         FirebaseDnsDirectory.filterDirectory(dir, scope, "")
                     }
                     StbAddMode.MANUAL -> emptyList()
@@ -2592,12 +2860,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 onAppendBackupDns = {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         val updated = mergeManager.appendBackupDnsToExisting(dup.id, match.server, binding)
-                                        if (updated != null) {
-                                            selectPlaylist(updated.id)
-                                            _catalogState.update { st -> st.copy(firebaseXtreamMatches = emptyList()) }
-                                            showToast("Yedek DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
-                                            launch(Dispatchers.Main) { onComplete() }
-                                        }
+                                        selectPlaylist(updated.id)
+                                        _catalogState.update { st -> st.copy(firebaseXtreamMatches = emptyList()) }
+                                        showToast("Yedek DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
+                                        launch(Dispatchers.Main) { onComplete() }
                                     }
                                 },
                                 onAddSeparately = {
@@ -2669,12 +2935,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 onAppendBackupDns = {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         val updated = mergeManager.appendBackupDnsToExisting(dup.id, match.portalBase, binding)
-                                        if (updated != null) {
-                                            selectPlaylist(updated.id)
-                                            _catalogState.update { st -> st.copy(firebaseStbMatches = emptyList()) }
-                                            showToast("Yedek MAG DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
-                                            launch(Dispatchers.Main) { onComplete() }
-                                        }
+                                        selectPlaylist(updated.id)
+                                        _catalogState.update { st -> st.copy(firebaseStbMatches = emptyList()) }
+                                        showToast("Yedek MAG DNS ve panel kaynağı mevcut hesaba (${updated.name}) eklendi.")
+                                        launch(Dispatchers.Main) { onComplete() }
                                     }
                                 },
                                 onAddSeparately = {

@@ -95,13 +95,13 @@ object FirebaseDnsClient {
         return File(dir, "codes_$safeKey.json") to File(dir, "servers_$safeKey.json")
     }
 
-    private suspend fun fetchSingleSourceDirectory(
+    private suspend fun fetchSingleSourceDirectoryDetailed(
         context: Context,
         baseUrl: String,
         forceRefresh: Boolean
-    ): List<DirectoryPanel> = withContext(Dispatchers.IO) {
+    ): FirebaseDnsDirectory.ParsedSourceResult = withContext(Dispatchers.IO) {
         val cleanBase = FirebaseDnsDirectory.trimBase(baseUrl)
-        if (cleanBase.isBlank()) return@withContext emptyList()
+        if (cleanBase.isBlank()) return@withContext FirebaseDnsDirectory.ParsedSourceResult(emptyList(), 0, 0)
         val isMaster = cleanBase.equals(FirebaseDnsDirectory.MASTERIPTV_SOURCE, ignoreCase = true)
         val (codesFile, serversFile) = cacheFiles(context, cleanBase)
 
@@ -109,7 +109,6 @@ object FirebaseDnsClient {
         val fresh = hasCache && (System.currentTimeMillis() - serversFile.lastModified() <= CACHE_MAX_AGE_MS)
 
         if (!forceRefresh && fresh) {
-            // Serve immediately from 24h cache and refresh atomically in background
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching {
                     val (cJson, sJson) = fetchSourceRemotePair(cleanBase, isMaster)
@@ -121,14 +120,14 @@ object FirebaseDnsClient {
             }
             val cachedCodes = if (codesFile.exists()) codesFile.readText() else "{}"
             val cachedServers = serversFile.readText()
-            val parsed = FirebaseDnsDirectory.parseRtdbDirectoryJson(cleanBase, cachedCodes, cachedServers)
-            if (parsed.isNotEmpty()) return@withContext parsed
+            val parsed = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(cleanBase, cachedCodes, cachedServers)
+            if (parsed.panels.isNotEmpty()) return@withContext parsed
         }
 
         try {
             val (cJson, sJson) = fetchSourceRemotePair(cleanBase, isMaster)
-            val parsed = FirebaseDnsDirectory.parseRtdbDirectoryJson(cleanBase, cJson, sJson)
-            if (parsed.isNotEmpty()) {
+            val parsed = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(cleanBase, cJson, sJson)
+            if (parsed.panels.isNotEmpty()) {
                 codesFile.writeText(cJson)
                 serversFile.writeText(sJson)
                 return@withContext parsed
@@ -139,8 +138,8 @@ object FirebaseDnsClient {
         } catch (t: Throwable) {
             if (hasCache) {
                 val cachedCodes = if (codesFile.exists()) codesFile.readText() else "{}"
-                val parsed = FirebaseDnsDirectory.parseRtdbDirectoryJson(cleanBase, cachedCodes, serversFile.readText())
-                if (parsed.isNotEmpty()) return@withContext parsed
+                val parsed = FirebaseDnsDirectory.parseRtdbDirectoryDetailed(cleanBase, cachedCodes, serversFile.readText())
+                if (parsed.panels.isNotEmpty()) return@withContext parsed
             }
             throw t
         }
@@ -158,25 +157,35 @@ object FirebaseDnsClient {
     }
 
     /**
-     * Fetches and merges Splayer (or custom URL) + MasterIPTV directories in parallel.
+     * Fetches and merges Splayer (or custom URL) + MasterIPTV directories in parallel,
+     * returning both the merged panels and detailed directory statistics.
      */
-    suspend fun fetchPanelDirectory(
+    suspend fun fetchPanelDirectoryWithStats(
         context: Context,
         customCodeSource: String = FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
         forceRefresh: Boolean = false
-    ): List<DirectoryPanel> = coroutineScope {
+    ): Pair<List<DirectoryPanel>, DirectoryStatsSummary> = coroutineScope {
         val primary = FirebaseDnsDirectory.trimBase(customCodeSource)
             .ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
         val sources = linkedSetOf(primary, FirebaseDnsDirectory.MASTERIPTV_SOURCE).toList()
         val deferreds = sources.map { src ->
-            async { runCatching { fetchSingleSourceDirectory(context, src, forceRefresh) }.getOrNull() }
+            async { runCatching { fetchSingleSourceDirectoryDetailed(context, src, forceRefresh) }.getOrNull() }
         }
-        val allItems = deferreds.awaitAll().filterNotNull().flatten()
+        val results = deferreds.awaitAll().filterNotNull()
+        val allItems = results.flatMap { it.panels }
         if (allItems.isEmpty()) {
             throw IOException("Firebase panel kaynaklarına erişilemedi ve yerel önbellek bulunamadı.")
         }
-        FirebaseDnsDirectory.mergeDirectory(allItems)
+        val merged = FirebaseDnsDirectory.mergeDirectory(allItems)
+        val stats = FirebaseDnsDirectory.computeDirectoryStats(results, merged)
+        merged to stats
     }
+
+    suspend fun fetchPanelDirectory(
+        context: Context,
+        customCodeSource: String = FirebaseDnsDirectory.DEFAULT_CODE_SOURCE,
+        forceRefresh: Boolean = false
+    ): List<DirectoryPanel> = fetchPanelDirectoryWithStats(context, customCodeSource, forceRefresh).first
 
     suspend fun resolvePanelName(baseUrl: String, code: String): String {
         val cleanBase = FirebaseDnsDirectory.trimBase(baseUrl).ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
@@ -199,11 +208,31 @@ object FirebaseDnsClient {
         val values: List<String?> = when (hostsRaw) {
             is Map<*, *> -> hostsRaw.values.map { it as? String }
             is List<*> -> hostsRaw.map { it as? String }
+            is String -> listOf(hostsRaw)
             else -> emptyList()
         }
         val valid = FirebaseDnsDirectory.validPanelHosts(values)
         if (valid.isEmpty()) throw IOException("Panel için geçerli DNS adresi bulunamadı.")
         return valid
+    }
+
+    suspend fun resolvePanelRecordMeta(baseUrl: String, panelName: String): Pair<List<String>, String> {
+        val cleanBase = FirebaseDnsDirectory.trimBase(baseUrl).ifBlank { FirebaseDnsDirectory.DEFAULT_CODE_SOURCE }
+        val encoded = URLEncoder.encode(panelName.trim(), "UTF-8").replace("+", "%20")
+        val raw = getJsonText("$cleanBase/Master/Servers/$encoded.json")
+        val obj = SimpleJson.parse(raw) as? Map<*, *>
+            ?: throw IOException("Panel için sunucu kaydı bulunamadı.")
+        val hostsRaw = obj["Hosts"] ?: obj["hosts"]
+        val values: List<String?> = when (hostsRaw) {
+            is Map<*, *> -> hostsRaw.values.map { it as? String }
+            is List<*> -> hostsRaw.map { it as? String }
+            is String -> listOf(hostsRaw)
+            else -> emptyList()
+        }
+        val valid = FirebaseDnsDirectory.validPanelHosts(values)
+        if (valid.isEmpty()) throw IOException("Panel için geçerli DNS adresi bulunamadı.")
+        val ua = FirebaseDnsDirectory.extractRecordUserAgent(obj)
+        return valid to ua
     }
 
     /**
@@ -707,10 +736,10 @@ object FirebaseDnsClient {
                     val values: List<String?> = when (hostsRaw) {
                         is Map<*, *> -> hostsRaw.values.map { it as? String }
                         is List<*> -> hostsRaw.map { it as? String }
+                        is String -> listOf(hostsRaw)
                         else -> emptyList()
                     }
-                    val ua = (obj["user_agent"] ?: obj["userAgent"] ?: obj["UserAgent"] ?: obj["ua"])
-                        ?.toString()?.trim().orEmpty().takeUnless { it.equals("null", true) || it.equals("none", true) }.orEmpty()
+                    val ua = FirebaseDnsDirectory.extractRecordUserAgent(obj)
                     FirebaseDnsDirectory.validPanelHosts(values) to ua
                 }.getOrDefault(emptyList<String>() to "")
             }

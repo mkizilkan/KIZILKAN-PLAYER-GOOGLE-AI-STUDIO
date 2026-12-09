@@ -154,7 +154,6 @@ class PlaybackCoordinator(
     )
 
     init {
-        castController.initialize()
         scope.launch {
             streamRecorder.state.collect { rec ->
                 _uiState.update {
@@ -166,6 +165,10 @@ class PlaybackCoordinator(
                 }
             }
         }
+    }
+
+    fun ensureCastInitialized() {
+        castController.initialize()
     }
 
     fun attachMpvView(view: KizilkanMpvSurfaceView?) {
@@ -238,6 +241,7 @@ class PlaybackCoordinator(
         preferredEngine: PreferredEngine,
         timeshiftMode: TimeshiftMode
     ) {
+        ensureCastInitialized()
         val gen = ++loadGeneration
         currentBufferProfile = bufferProfile
         currentPreferredEngine = preferredEngine

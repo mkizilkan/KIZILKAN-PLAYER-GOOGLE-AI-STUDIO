@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,11 +33,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
@@ -298,6 +303,7 @@ fun EditPlaylistScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistSelectScreen(
     playlists: List<PlaylistEntity>,
@@ -317,17 +323,23 @@ fun PlaylistSelectScreen(
     onTogglePin: (String) -> Unit = {},
     onMove: (String, Int) -> Unit = { _, _ -> },
     onMoveTop: (String) -> Unit = {},
-    onMoveBottom: (String) -> Unit = {}
+    onMoveBottom: (String) -> Unit = {},
+    isRefreshingAll: Boolean = false,
+    refreshAllStatus: String = "",
+    onRefreshAll: () -> Unit = {},
+    onCancelRefreshAll: () -> Unit = {},
+    onTestConnection: suspend (PlaylistEntity) -> Pair<Boolean, String> = { true to "Bağlantı hazır." },
+    onShowMessage: (String) -> Unit = {}
 ) {
     BackHandler { onClose() }
     val palette = LocalKizilkanPalette.current
-    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val numberFormat = remember { NumberFormat.getIntegerInstance(Locale.forLanguageTag("tr-TR")) }
 
     var typeFilter by rememberSaveable { mutableStateOf("all") }
     var showSortDialog by remember { mutableStateOf(false) }
     var reorderMode by rememberSaveable { mutableStateOf(false) }
+    var infoPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var focusTargetPlaylistId by remember { mutableStateOf<String?>(null) }
     val focusRequesters = remember { mutableMapOf<String, FocusRequester>() }
 
@@ -425,11 +437,11 @@ fun PlaylistSelectScreen(
                         }
                     }
 
-                    // Action row: Sort dialog + Reorder mode toggle
-                    Row(
+                    // Action row: Sort dialog + Reorder mode + Refresh All (A3)
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(
                             onClick = { showSortDialog = true },
@@ -466,6 +478,28 @@ fun PlaylistSelectScreen(
                                     Text("Sırayı Düzenle")
                                 }
                             }
+                        }
+                        if (playlists.isNotEmpty() && !reorderMode) {
+                            OutlinedButton(
+                                onClick = if (isRefreshingAll) onCancelRefreshAll else onRefreshAll,
+                                modifier = Modifier.testTag("playlist_refresh_all_btn")
+                            ) {
+                                Icon(Icons.Default.Autorenew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isRefreshingAll) "Durdur" else "Tümünü Güncelle")
+                            }
+                        }
+                    }
+                    if (isRefreshingAll) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primary)
+                            Text(
+                                text = refreshAllStatus.ifBlank { "Tüm listeler güncelleniyor…" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -747,10 +781,10 @@ fun PlaylistSelectScreen(
                                     }
                                 }
                             } else {
-                                // Preserved standard action buttons
-                                Row(
+                                // Preserved standard action buttons + A1 Account Info Card trigger
+                                FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Button(
                                         onClick = {
@@ -761,6 +795,14 @@ fun PlaylistSelectScreen(
                                         modifier = Modifier.testTag("select_pl_${pl.id}")
                                     ) {
                                         Text(if (isSelected) "Aktif" else "Seç")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { infoPlaylist = pl },
+                                        modifier = Modifier.testTag("info_pl_${pl.id}")
+                                    ) {
+                                        Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Bilgi")
                                     }
                                     OutlinedButton(onClick = { onEdit(pl) }) {
                                         Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -783,6 +825,15 @@ fun PlaylistSelectScreen(
             }
             item(key = "footer_spacer") { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    infoPlaylist?.let { targetPl ->
+        AccountInfoDialog(
+            playlist = targetPl,
+            onTestConnection = onTestConnection,
+            onShowMessage = onShowMessage,
+            onDismiss = { infoPlaylist = null }
+        )
     }
 
     // L5: 15-mode Sort Dialog + "Sabitlenenleri en üstte tut" checkbox

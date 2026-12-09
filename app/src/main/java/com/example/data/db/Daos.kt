@@ -77,6 +77,16 @@ interface MediaItemDao {
 
     @Query(
         """
+        SELECT DISTINCT categoryName
+        FROM media_items
+        WHERE playlistId = :playlistId AND categoryName != ''
+        ORDER BY categoryName ASC
+        """
+    )
+    suspend fun getAllCategoryNames(playlistId: String): List<String>
+
+    @Query(
+        """
         SELECT kind, COUNT(*) as count
         FROM media_items
         WHERE playlistId = :playlistId
