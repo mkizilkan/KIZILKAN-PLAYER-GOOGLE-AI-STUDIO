@@ -25,12 +25,37 @@ enum class TvModeOverride(val key: String, val label: String) {
     }
 }
 
-enum class TvLayoutMode(val key: String, val label: String) {
-    COLUMNS("columns", "TiviMate Sütunlu"),
-    CLASSIC("classic", "Klasik Izgara");
+enum class TvLayoutMode(val key: String, val label: String, val subtitle: String) {
+    COLUMNS("columns", "TiviMate Sütunlu", "Sol menü, kategori sütunu, canlı önizleme ve EPG"),
+    CLASSIC("classic", "Klasik Izgara", "Smarters/IBO tarzı üst sekme ve kart ızgarası"),
+    CINEMATIC("cinematic", "Sinematik Vitrin", "Netflix/Stremio tarzı büyük kapak ve yatay raflar"),
+    EPG_GUIDE("epg_guide", "Klasik TV Rehberi", "Televizo/OTT tarzı önizleme + saat çizelgeli EPG"),
+    MINIMAL_PANEL("minimal_panel", "Minimalist Panel", "Sparkle/Plex tarzı açılır ikon menü ve geniş duvar"),
+    VU_DASHBOARD("vu_dashboard", "Vu Pano", "Vu IPTV tarzı büyük cam kartlı ana giriş panosu");
 
     companion object {
         fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: COLUMNS
+    }
+}
+
+enum class PosterGridDensity(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val targetItemsPerScreen: Int
+) {
+    D4("d4", "4'lü (Büyük)", "4", 4),
+    D8("d8", "8'li (Orta)", "8", 8),
+    D12("d12", "12'li (Sıkı)", "12", 12),
+    D16("d16", "16'lı (Ultra)", "16", 16);
+
+    fun next(): PosterGridDensity {
+        val list = entries
+        return list[(ordinal + 1) % list.size]
+    }
+
+    companion object {
+        fun fromKey(k: String?) = entries.firstOrNull { it.key == k } ?: D4
     }
 }
 
@@ -273,6 +298,7 @@ data class UserSettings(
     val activePlaylistId: String = "",
     val tvModeOverride: TvModeOverride = TvModeOverride.AUTO,
     val tvLayoutMode: TvLayoutMode = TvLayoutMode.COLUMNS,
+    val posterGridDensity: PosterGridDensity = PosterGridDensity.D4,
     val bufferProfile: BufferProfile = BufferProfile.FAST,
     val fineBufferDelaySec: Double = -1.0,
     val preferredEngine: PreferredEngine = PreferredEngine.AUTO,
@@ -302,6 +328,7 @@ data class UserSettings(
     val playlistLocalMetaJson: String = "{}",
     val playlistOrderMigratedV1: Boolean = false,
     val localMediaJson: String = "[]",
+    val localMediaFoldersJson: String = "[]",
     val backgroundPlaybackEnabled: Boolean = false,
     val autoRefreshEnabled: Boolean = false,
     val autoRefreshIntervalHours: Int = 24,
@@ -324,6 +351,7 @@ class AppPreferences(private val context: Context) {
         val ACTIVE_PLAYLIST_ID = stringPreferencesKey("active_playlist_id")
         val TV_MODE_OVERRIDE = stringPreferencesKey("tv_mode_override")
         val TV_LAYOUT_MODE = stringPreferencesKey("tv_layout_mode")
+        val POSTER_GRID_DENSITY = stringPreferencesKey("poster_grid_density")
         val BUFFER_PROFILE = stringPreferencesKey("buffer_profile")
         val FINE_BUFFER_DELAY_SEC = stringPreferencesKey("fine_buffer_delay_sec")
         val PREFERRED_ENGINE = stringPreferencesKey("preferred_engine")
@@ -353,6 +381,7 @@ class AppPreferences(private val context: Context) {
         val PLAYLIST_LOCAL_META_JSON = stringPreferencesKey("playlist_local_meta_json")
         val PLAYLIST_ORDER_MIGRATED_V1 = booleanPreferencesKey("playlist_order_migrated_v1")
         val LOCAL_MEDIA_JSON = stringPreferencesKey("local_media_json")
+        val LOCAL_MEDIA_FOLDERS_JSON = stringPreferencesKey("local_media_folders_json")
         val BACKGROUND_PLAYBACK_ENABLED = booleanPreferencesKey("background_playback_enabled")
         val AUTO_REFRESH_ENABLED = booleanPreferencesKey("auto_refresh_enabled")
         val AUTO_REFRESH_INTERVAL_HOURS = intPreferencesKey("auto_refresh_interval_hours")
@@ -371,6 +400,7 @@ class AppPreferences(private val context: Context) {
             activePlaylistId = p[Keys.ACTIVE_PLAYLIST_ID] ?: "",
             tvModeOverride = TvModeOverride.fromKey(p[Keys.TV_MODE_OVERRIDE]),
             tvLayoutMode = TvLayoutMode.fromKey(p[Keys.TV_LAYOUT_MODE]),
+            posterGridDensity = PosterGridDensity.fromKey(p[Keys.POSTER_GRID_DENSITY]),
             bufferProfile = BufferProfile.fromKey(p[Keys.BUFFER_PROFILE]),
             fineBufferDelaySec = p[Keys.FINE_BUFFER_DELAY_SEC]?.toDoubleOrNull() ?: -1.0,
             preferredEngine = PreferredEngine.fromKey(p[Keys.PREFERRED_ENGINE]),
@@ -402,6 +432,7 @@ class AppPreferences(private val context: Context) {
             playlistLocalMetaJson = p[Keys.PLAYLIST_LOCAL_META_JSON] ?: "{}",
             playlistOrderMigratedV1 = p[Keys.PLAYLIST_ORDER_MIGRATED_V1] ?: false,
             localMediaJson = p[Keys.LOCAL_MEDIA_JSON] ?: "[]",
+            localMediaFoldersJson = p[Keys.LOCAL_MEDIA_FOLDERS_JSON] ?: "[]",
             backgroundPlaybackEnabled = p[Keys.BACKGROUND_PLAYBACK_ENABLED] ?: false,
             autoRefreshEnabled = p[Keys.AUTO_REFRESH_ENABLED] ?: false,
             autoRefreshIntervalHours = hours,
@@ -422,6 +453,7 @@ class AppPreferences(private val context: Context) {
             p[Keys.ACTIVE_PLAYLIST_ID] = next.activePlaylistId
             p[Keys.TV_MODE_OVERRIDE] = next.tvModeOverride.key
             p[Keys.TV_LAYOUT_MODE] = next.tvLayoutMode.key
+            p[Keys.POSTER_GRID_DENSITY] = next.posterGridDensity.key
             p[Keys.BUFFER_PROFILE] = next.bufferProfile.key
             p[Keys.FINE_BUFFER_DELAY_SEC] = next.fineBufferDelaySec.toString()
             p[Keys.PREFERRED_ENGINE] = next.preferredEngine.key
@@ -451,6 +483,7 @@ class AppPreferences(private val context: Context) {
             p[Keys.PLAYLIST_LOCAL_META_JSON] = next.playlistLocalMetaJson
             p[Keys.PLAYLIST_ORDER_MIGRATED_V1] = next.playlistOrderMigratedV1
             p[Keys.LOCAL_MEDIA_JSON] = next.localMediaJson
+            p[Keys.LOCAL_MEDIA_FOLDERS_JSON] = next.localMediaFoldersJson
             p[Keys.BACKGROUND_PLAYBACK_ENABLED] = next.backgroundPlaybackEnabled
             p[Keys.AUTO_REFRESH_ENABLED] = next.autoRefreshEnabled
             p[Keys.AUTO_REFRESH_INTERVAL_HOURS] = next.autoRefreshIntervalHours

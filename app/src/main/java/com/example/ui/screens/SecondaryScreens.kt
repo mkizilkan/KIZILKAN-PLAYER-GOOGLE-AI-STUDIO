@@ -66,6 +66,7 @@ import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
 import com.example.data.prefs.PreferredEngine
 import com.example.data.prefs.TimeshiftMode
+import com.example.data.prefs.PosterGridDensity
 import com.example.data.prefs.TvLayoutMode
 import com.example.data.prefs.TvModeOverride
 import com.example.data.prefs.UserSettings
@@ -283,6 +284,7 @@ fun SettingsAndDiagnosticsScreen(
     onSetTheme: (String) -> Unit,
     onSetTvMode: (TvModeOverride) -> Unit,
     onSetTvLayout: (TvLayoutMode) -> Unit,
+    onSetPosterGridDensity: (PosterGridDensity) -> Unit = {},
     onSetBuffer: (BufferProfile) -> Unit,
     onSetEngine: (PreferredEngine) -> Unit,
     onSetTimeshift: (TimeshiftMode) -> Unit,
@@ -327,6 +329,7 @@ fun SettingsAndDiagnosticsScreen(
         onSetTheme = onSetTheme,
         onSetTvMode = onSetTvMode,
         onSetTvLayout = onSetTvLayout,
+        onSetPosterGridDensity = onSetPosterGridDensity,
         onSetBuffer = onSetBuffer,
         onSetEngine = onSetEngine,
         onSetTimeshift = onSetTimeshift,

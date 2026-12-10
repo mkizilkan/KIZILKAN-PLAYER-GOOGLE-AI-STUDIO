@@ -95,6 +95,10 @@ import com.example.data.db.PlaylistEntity
 import com.example.data.iptv.NowNextEpg
 import com.example.data.iptv.RefreshDiffReport
 import com.example.data.prefs.ParentalPolicy
+import com.example.data.prefs.PosterGridDensity
+import com.example.ui.common.GridDensityCalculator
+import com.example.ui.common.GridDensityQuickButton
+import com.example.ui.common.GridDensitySpec
 import com.example.ui.player.CastRouteButtonView
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.viewmodel.AppSection
@@ -116,6 +120,8 @@ fun MobileHomeScreen(
     recent: List<LibraryStateEntity>,
     customGroups: List<CustomGroupEntity> = emptyList(),
     lockedCategories: Set<String> = emptySet(),
+    posterGridDensity: PosterGridDensity = PosterGridDensity.D4,
+    onSetPosterGridDensity: (PosterGridDensity) -> Unit = {},
     onSelectSection: (AppSection) -> Unit,
     onSelectPlaylist: (String) -> Unit,
     onSelectCategory: (String) -> Unit,
@@ -495,31 +501,54 @@ fun MobileHomeScreen(
 
                             AppSection.VOD, AppSection.SERIES -> {
                                 Column(modifier = Modifier.fillMaxSize()) {
-                                    CategoryChipRow(
-                                        customGroups = customGroups,
-                                        categories = state.categories.map { it.categoryName to it.count },
-                                        lockedCategories = lockedCategories,
-                                        sessionUnlockedCategories = state.sessionUnlockedCategories,
-                                        selected = state.selectedCategory,
-                                        onSelect = onSelectCategory
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(end = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            CategoryChipRow(
+                                                customGroups = customGroups,
+                                                categories = state.categories.map { it.categoryName to it.count },
+                                                lockedCategories = lockedCategories,
+                                                sessionUnlockedCategories = state.sessionUnlockedCategories,
+                                                selected = state.selectedCategory,
+                                                onSelect = onSelectCategory
+                                            )
+                                        }
+                                        GridDensityQuickButton(
+                                            density = posterGridDensity,
+                                            onSelect = onSetPosterGridDensity,
+                                            isTv = false
+                                        )
+                                    }
                                     if (state.isLoadingItems) {
                                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                             CircularProgressIndicator(color = palette.primary)
                                         }
                                     } else {
-                                        LazyVerticalGrid(
-                                            columns = GridCells.Adaptive(minSize = 126.dp),
-                                            contentPadding = PaddingValues(12.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
-                                                MobilePosterCard(
-                                                    item = item,
-                                                    onClick = { onPlayItem(item) },
-                                                    onLongClick = { onLongClickItem(item) }
-                                                )
+                                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                            val spec = GridDensityCalculator.calculate(
+                                                availableWidthDp = maxWidth.value,
+                                                availableHeightDp = maxHeight.value,
+                                                density = posterGridDensity,
+                                                isTvMode = false,
+                                                isLiveCard = false
+                                            )
+                                            LazyVerticalGrid(
+                                                columns = GridCells.Fixed(spec.columns),
+                                                contentPadding = PaddingValues(if (spec.isUltraCompact) 8.dp else 12.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(spec.horizontalSpacing),
+                                                verticalArrangement = Arrangement.spacedBy(spec.verticalSpacing),
+                                                modifier = Modifier.fillMaxSize().testTag("mobile_poster_grid_${posterGridDensity.key}")
+                                            ) {
+                                                items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
+                                                    MobilePosterCard(
+                                                        item = item,
+                                                        spec = spec,
+                                                        onClick = { onPlayItem(item) },
+                                                        onLongClick = { onLongClickItem(item) }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -561,11 +590,11 @@ private fun SectionCountPill(
         modifier = modifier.clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            Icon(icon, contentDescription = null, tint = if (selected) accent else palette.textSecondary, modifier = Modifier.size(15.dp))
+            Icon(icon, contentDescription = null, tint = if (selected) accent else palette.textSecondary, modifier = Modifier.size(14.dp))
             Spacer(Modifier.width(4.dp))
             Text(
                 text = label,
@@ -573,7 +602,9 @@ private fun SectionCountPill(
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = if (selected) palette.textPrimary else palette.textSecondary,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             Spacer(Modifier.width(4.dp))
             Surface(
@@ -581,10 +612,12 @@ private fun SectionCountPill(
                 shape = RoundedCornerShape(999.dp)
             ) {
                 Text(
-                    text = count.toString(),
+                    text = GridDensityCalculator.formatCompactCount(count),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = accent,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                 )
             }
@@ -802,13 +835,15 @@ private fun MobileLiveChannelCard(
 @Composable
 private fun MobilePosterCard(
     item: MediaItemEntity,
+    spec: GridDensitySpec,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val palette = LocalKizilkanPalette.current
+    val corner = if (spec.isUltraCompact) 8.dp else if (spec.isCompact) 10.dp else 12.dp
     Card(
         colors = CardDefaults.cardColors(containerColor = palette.surface),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(corner),
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
@@ -820,7 +855,7 @@ private fun MobilePosterCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(2f / 3f)
+                    .aspectRatio(spec.cardAspectRatio)
                     .background(palette.background)
             ) {
                 AsyncImage(
@@ -829,40 +864,69 @@ private fun MobilePosterCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (RefreshDiffReport.isNewItem(item.addedAtMs)) {
+                if (RefreshDiffReport.isNewItem(item.addedAtMs) && !spec.isUltraCompact) {
                     Surface(
                         color = palette.primary,
                         shape = RoundedCornerShape(4.dp),
-                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                        modifier = Modifier.align(Alignment.TopStart).padding(if (spec.isCompact) 4.dp else 6.dp)
                     ) {
-                        Text("YENİ", modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                        Text(
+                            "YENİ",
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = if (spec.isCompact) 9.sp else 11.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
                 if (item.rating.isNotBlank()) {
                     Surface(
                         color = Color(0xCC000000),
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(5.dp),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(6.dp)
+                            .padding(if (spec.isCompact) 4.dp else 6.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(horizontal = if (spec.isCompact) 4.dp else 5.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Icon(Icons.Default.Star, contentDescription = null, tint = palette.warning, modifier = Modifier.size(11.dp))
-                            Text(item.rating.take(4), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                            Icon(
+                                Icons.Default.Star,
+                                contentDescription = null,
+                                tint = palette.warning,
+                                modifier = Modifier.size(if (spec.isCompact) 9.dp else 11.dp)
+                            )
+                            Text(
+                                item.rating.take(4),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = if (spec.isCompact) 9.sp else 11.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
             }
             Text(
                 text = item.name,
-                modifier = Modifier.padding(8.dp),
-                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(
+                    horizontal = if (spec.isUltraCompact) 5.dp else 8.dp,
+                    vertical = if (spec.isUltraCompact) 4.dp else 7.dp
+                ),
+                style = if (spec.isUltraCompact) {
+                    MaterialTheme.typography.labelSmall
+                } else if (spec.isCompact) {
+                    MaterialTheme.typography.bodySmall
+                } else {
+                    MaterialTheme.typography.bodyMedium
+                },
                 color = palette.textPrimary,
-                maxLines = 2,
+                maxLines = spec.titleMaxLines,
                 overflow = TextOverflow.Ellipsis
             )
         }

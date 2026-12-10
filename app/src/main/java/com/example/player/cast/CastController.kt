@@ -98,8 +98,11 @@ class CastController(
         runCatching {
             val (castUrl, mimeType) = when {
                 request.localUri != null -> {
-                    val bridged = bridgeServer.registerLocalFile(request.localUri, "video/mp4")
-                    bridged to MimeTypes.VIDEO_MP4
+                    val mime = request.localMimeType.ifBlank {
+                        context.contentResolver.getType(request.localUri) ?: MimeTypes.VIDEO_MP4
+                    }
+                    val bridged = bridgeServer.registerLocalFile(request.localUri, mime)
+                    bridged to mime
                 }
                 needsLocalBridge(resolvedUrl, resolvedHeaders) -> {
                     val mime = CastBridgeServer.guessMimeType(resolvedUrl)
@@ -138,25 +141,44 @@ class CastController(
         }
     }
 
-    fun castLocalPhoto(uri: Uri, title: String, mimeType: String = "image/jpeg"): Boolean {
+    fun castLocalMedia(uri: Uri, title: String, mimeType: String): Boolean {
         if (castContext == null) initialize()
         val cp = castPlayer ?: return false
         if (!cp.isCastSessionAvailable) return false
+        val normalizedMime = mimeType.ifBlank {
+            context.contentResolver.getType(uri) ?: "video/mp4"
+        }
         return runCatching {
-            val bridged = bridgeServer.registerLocalFile(uri, mimeType)
-            val metadata = MediaMetadata.Builder().setTitle(title).build()
+            val bridged = bridgeServer.registerLocalFile(uri, normalizedMime)
+            val metadata = MediaMetadata.Builder()
+                .setTitle(title)
+                .setSubtitle(
+                    when {
+                        normalizedMime.startsWith("image/") -> "KIZILKAN Fotoğraf"
+                        normalizedMime.startsWith("audio/") -> "KIZILKAN Müzik"
+                        else -> "KIZILKAN Yerel Video"
+                    }
+                )
+                .build()
             val mediaItem = MediaItem.Builder()
                 .setUri(bridged)
-                .setMimeType(mimeType)
+                .setMimeType(normalizedMime)
                 .setMediaMetadata(metadata)
                 .build()
             cp.setMediaItem(mediaItem)
             cp.prepare()
             cp.play()
-            flightRecorder.log("cast", "CAST_PHOTO_LOADED", "Fotoğraf Chromecast'e gönderildi: $title")
+            flightRecorder.log("cast", "CAST_LOCAL_LOADED", "Yerel medya Chromecast'e gönderildi ($normalizedMime): $title")
             true
+        }.onFailure { t ->
+            val msg = "Yerel medya aktarım hatası: ${t.message}"
+            _state.value = _state.value.copy(lastError = msg)
+            flightRecorder.log("cast", "CAST_LOCAL_FAIL", msg, "ERROR")
         }.getOrDefault(false)
     }
+
+    fun castLocalPhoto(uri: Uri, title: String, mimeType: String = "image/jpeg"): Boolean =
+        castLocalMedia(uri, title, mimeType.ifBlank { "image/jpeg" })
 
     fun play() { castPlayer?.play() }
     fun pause() { castPlayer?.pause() }

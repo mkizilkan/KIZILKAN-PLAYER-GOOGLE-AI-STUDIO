@@ -86,7 +86,7 @@ import com.example.ui.screens.EpgTimelineScreen
 import com.example.ui.screens.GlobalSearchOverlay
 import com.example.ui.screens.HiddenManagerScreen
 import com.example.ui.screens.LinkTesterScreen
-import com.example.ui.screens.MediaCenterScreen
+import com.example.ui.screens.LocalMediaCenterScreen
 import com.example.ui.screens.MediaDetailScreen
 import com.example.ui.screens.MultiViewScreen
 import com.example.ui.screens.ParentalPinModal
@@ -103,8 +103,8 @@ import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.tv.LocalTvFocusMemory
 import com.example.ui.tv.RemoteKeyAction
 import com.example.ui.tv.RemoteKeyDispatcher
-import com.example.ui.tv.TvClassicHomeScreen
-import com.example.ui.tv.TvHomeScreen
+import com.example.ui.tv.TvHomeBundle
+import com.example.ui.tv.TvLayoutHost
 import com.example.ui.viewmodel.AppSection
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.ShortcutHelper
@@ -675,34 +675,11 @@ private fun KizilkanAppRoot(
     KizilkanTheme(themeId = settings.themeId, isTvMode = isTvMode) {
         val palette = LocalKizilkanPalette.current
         Box(modifier = Modifier.fillMaxSize().background(palette.background)) {
-            // Base Home Layer: TV Box (TiviMate 4-zone or Classic Grid) vs Adaptive Mobile/Tablet UI
+            // Base Home Layer: 6-Theme TV Box Router vs Adaptive Mobile/Tablet UI
             if (isTvMode) {
-                if (settings.tvLayoutMode == TvLayoutMode.CLASSIC) {
-                    TvClassicHomeScreen(
-                        state = catalogState,
-                        playlists = playlists,
-                        favorites = favorites,
-                        recent = recent,
-                        customGroups = customGroups,
-                        onSelectSection = viewModel::selectSection,
-                        onSelectCategory = viewModel::selectCategory,
-                        onPlayItem = viewModel::playMediaItem,
-                        onLongClickItem = { actionSheetItem = it },
-                        onPlayLibraryItem = viewModel::playFromLibraryState,
-                        onOpenSearch = viewModel::openSearch,
-                        onOpenAddPlaylist = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
-                        onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
-                        onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
-                        onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
-                        onOpenStats = { activeRoute = ActiveModalRoute.STATS },
-                        onOpenProfiles = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
-                        onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS },
-                        onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
-                        onOpenCatchupArchive = { openCatchupFor(null) },
-                        onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER }
-                    )
-                } else {
-                    TvHomeScreen(
+                TvLayoutHost(
+                    layoutMode = settings.tvLayoutMode,
+                    bundle = TvHomeBundle(
                         state = catalogState,
                         playlists = playlists,
                         favorites = favorites,
@@ -710,6 +687,8 @@ private fun KizilkanAppRoot(
                         customGroups = customGroups,
                         previewEnabled = settings.tvPreviewEnabled,
                         isFullscreenPlayerOpen = isPlayerOpen,
+                        posterGridDensity = settings.posterGridDensity,
+                        onSetPosterGridDensity = viewModel::setPosterGridDensity,
                         onSelectSection = viewModel::selectSection,
                         onSelectPlaylist = viewModel::selectPlaylist,
                         onSelectCategory = viewModel::selectCategory,
@@ -719,18 +698,22 @@ private fun KizilkanAppRoot(
                         onToggleFavorite = viewModel::toggleFavorite,
                         onOpenSearch = viewModel::openSearch,
                         onOpenAddPlaylist = { activeRoute = ActiveModalRoute.ADD_PLAYLIST },
+                        onOpenPlaylistSelect = { activeRoute = ActiveModalRoute.PLAYLIST_SELECT },
                         onRefreshPlaylist = viewModel::refreshActivePlaylist,
                         onOpenSettings = { activeRoute = ActiveModalRoute.SETTINGS },
                         onOpenEpgScreen = {
                             viewModel.selectSection(AppSection.LIVE)
                             activeRoute = ActiveModalRoute.EPG
                         },
+                        onOpenDownloads = { activeRoute = ActiveModalRoute.DOWNLOADS },
                         onOpenLocalMedia = { activeRoute = ActiveModalRoute.LOCAL_MEDIA },
+                        onOpenStats = { activeRoute = ActiveModalRoute.STATS },
+                        onOpenProfiles = { activeRoute = ActiveModalRoute.PROFILE_SELECT },
                         onOpenMultiView = { activeRoute = ActiveModalRoute.MULTI_VIEW },
                         onOpenCatchupArchive = { openCatchupFor(null) },
                         onOpenTransferHub = { activeRoute = ActiveModalRoute.PLAYLIST_TRANSFER }
                     )
-                }
+                )
             } else {
                 MobileHomeScreen(
                     state = catalogState,
@@ -739,6 +722,8 @@ private fun KizilkanAppRoot(
                     recent = recent,
                     customGroups = customGroups,
                     lockedCategories = settings.parentalLockedCategories,
+                    posterGridDensity = settings.posterGridDensity,
+                    onSetPosterGridDensity = viewModel::setPosterGridDensity,
                     onSelectSection = viewModel::selectSection,
                     onSelectPlaylist = viewModel::selectPlaylist,
                     onSelectCategory = viewModel::selectCategory,
@@ -1017,12 +1002,20 @@ private fun KizilkanAppRoot(
                     )
                 }
                 ActiveModalRoute.LOCAL_MEDIA -> {
-                    MediaCenterScreen(
+                    LocalMediaCenterScreen(
                         files = catalogState.localFiles,
+                        folders = catalogState.localFolders,
+                        posterGridDensity = settings.posterGridDensity,
+                        isCastConnected = playbackState.isCasting,
+                        castDeviceName = playbackState.castDeviceName,
+                        onSetPosterGridDensity = viewModel::setPosterGridDensity,
                         onClose = { activeRoute = ActiveModalRoute.NONE },
-                        onAddFile = { viewModel.addLocalMediaEntry(it.uri, it.name, it.mimeType) },
+                        onAddFiles = viewModel::addLocalMediaEntries,
+                        onAddFolderTree = viewModel::addLocalMediaFolder,
+                        onRescanFolder = viewModel::rescanLocalMediaFolder,
+                        onRemoveFolder = viewModel::removeLocalMediaFolder,
                         onPlayLocal = viewModel::playLocalMedia,
-                        onCastLocalPhoto = viewModel::castLocalPhoto,
+                        onCastLocalMedia = viewModel::castLocalMedia,
                         onRemoveFile = viewModel::removeLocalMediaEntry
                     )
                 }
@@ -1103,6 +1096,7 @@ private fun KizilkanAppRoot(
                         onSetTheme = viewModel::setTheme,
                         onSetTvMode = viewModel::setTvModeOverride,
                         onSetTvLayout = viewModel::setTvLayout,
+                        onSetPosterGridDensity = viewModel::setPosterGridDensity,
                         onSetBuffer = viewModel::setBufferProfile,
                         onSetFineBufferDelay = viewModel::setFineBufferDelay,
                         onSetEngine = viewModel::setPreferredEngine,

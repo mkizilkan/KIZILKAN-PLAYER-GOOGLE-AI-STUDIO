@@ -118,6 +118,7 @@ import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
 import com.example.data.prefs.PreferredEngine
 import com.example.data.prefs.TimeshiftMode
+import com.example.data.prefs.PosterGridDensity
 import com.example.data.prefs.TvLayoutMode
 import com.example.data.prefs.TvModeOverride
 import com.example.data.prefs.UserSettings
@@ -159,6 +160,7 @@ fun CategorizedSettingsScreen(
     onSetTheme: (String) -> Unit,
     onSetTvMode: (TvModeOverride) -> Unit,
     onSetTvLayout: (TvLayoutMode) -> Unit,
+    onSetPosterGridDensity: (PosterGridDensity) -> Unit = {},
     onSetBuffer: (BufferProfile) -> Unit,
     onSetFineBufferDelay: (Double?) -> Unit = {},
     onSetEngine: (PreferredEngine) -> Unit,
@@ -384,7 +386,9 @@ fun CategorizedSettingsScreen(
                 }
                 LazyColumn(
                     state = bodyListState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("settings_body_list"),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -786,7 +790,7 @@ fun CategorizedSettingsScreen(
                                                 )
                                             }
                                         }
-                                        Text("TV Düzeni", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                                        Text("TV Düzeni (6 Tema)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -799,10 +803,44 @@ fun CategorizedSettingsScreen(
                                                     colors = FilterChipDefaults.filterChipColors(
                                                         selectedContainerColor = palette.primary,
                                                         selectedLabelColor = Color.White
-                                                    )
+                                                    ),
+                                                    modifier = Modifier.testTag("tv_layout_chip_${l.key}")
                                                 )
                                             }
                                         }
+                                        Text(
+                                            text = settings.tvLayoutMode.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary
+                                        )
+                                        HorizontalDivider(color = palette.border)
+                                        Text(
+                                            "Afiş ve İçerik Yoğunluğu (Mobil & TV Box)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textSecondary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            PosterGridDensity.entries.forEach { d ->
+                                                FilterChip(
+                                                    selected = settings.posterGridDensity == d,
+                                                    onClick = { onSetPosterGridDensity(d) },
+                                                    label = { Text(d.label) },
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        selectedContainerColor = palette.primary,
+                                                        selectedLabelColor = Color.White
+                                                    ),
+                                                    modifier = Modifier.testTag("poster_density_chip_${d.key}")
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "Ekranda yaklaşık ${settings.posterGridDensity.targetItemsPerScreen} içerik sığacak şekilde yatay ve dikey konumda otomatik boyutlanır.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary
+                                        )
                                         HorizontalDivider(color = palette.border)
                                         CleanSwitchRow(
                                             title = "TV Canlı Önizleme Penceresi",

@@ -90,13 +90,15 @@ class CastBridgeServer(private val context: Context) {
         val port = startIfNeeded()
         val ip = resolveBestLanIpv4(context)
             ?: throw IllegalStateException("Yerel medya yayını için Wi-Fi/Ethernet bağlantısı gerekli.")
+        val normalizedMime = mimeType.ifBlank { "video/mp4" }
         val routeId = "f_${System.nanoTime().toString(36)}"
         routes[routeId] = BridgeRoute(
             id = routeId,
             localUri = uri,
-            mimeType = mimeType.ifBlank { "video/mp4" }
+            mimeType = normalizedMime
         )
-        return "http://$ip:$port/cast/$sessionToken/$routeId/file.mp4"
+        val ext = extensionForMime(normalizedMime)
+        return "http://$ip:$port/cast/$sessionToken/$routeId/media$ext"
     }
 
     fun stop() {
@@ -282,6 +284,20 @@ class CastBridgeServer(private val context: Context) {
         return try {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                 val totalLen = afd.length
+                if (totalLen <= 0L) {
+                    // Fallback for SAF providers that report UNKNOWN_LENGTH (-1)
+                    val sb = StringBuilder()
+                    sb.append("HTTP/1.1 200 OK\r\n")
+                    sb.append("Content-Type: $mimeType\r\n")
+                    sb.append("Access-Control-Allow-Origin: *\r\n")
+                    sb.append("Connection: close\r\n\r\n")
+                    output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+                    afd.createInputStream().use { fis ->
+                        fis.copyTo(output, 32 * 1024)
+                    }
+                    output.flush()
+                    return false
+                }
                 val (start, end, isPartial) = parseRange(rangeHeader, totalLen)
                 val lengthToSend = (end - start + 1).coerceAtLeast(0L)
                 val statusLine = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
@@ -389,7 +405,36 @@ class CastBridgeServer(private val context: Context) {
                 l.contains(".mpd") -> "application/dash+xml"
                 l.contains(".mp4") -> "video/mp4"
                 l.contains(".mkv") -> "video/x-matroska"
+                l.contains(".webm") -> "video/webm"
+                l.contains(".mp3") -> "audio/mpeg"
+                l.contains(".m4a") || l.contains(".aac") -> "audio/mp4"
+                l.contains(".flac") -> "audio/flac"
+                l.contains(".wav") -> "audio/wav"
+                l.contains(".ogg") -> "audio/ogg"
+                l.contains(".png") -> "image/png"
+                l.contains(".webp") -> "image/webp"
+                l.contains(".gif") -> "image/gif"
+                l.contains(".jpg") || l.contains(".jpeg") -> "image/jpeg"
                 else -> "video/mp2t"
+            }
+        }
+
+        fun extensionForMime(mimeType: String): String {
+            val l = mimeType.lowercase().substringBefore(';').trim()
+            return when {
+                l == "image/png" -> ".png"
+                l == "image/webp" -> ".webp"
+                l == "image/gif" -> ".gif"
+                l.startsWith("image/") -> ".jpg"
+                l == "audio/mpeg" || l == "audio/mp3" -> ".mp3"
+                l == "audio/flac" -> ".flac"
+                l == "audio/wav" || l == "audio/x-wav" -> ".wav"
+                l == "audio/ogg" -> ".ogg"
+                l.startsWith("audio/") -> ".m4a"
+                l == "video/x-matroska" -> ".mkv"
+                l == "video/webm" -> ".webm"
+                l == "video/mp2t" -> ".ts"
+                else -> ".mp4"
             }
         }
 

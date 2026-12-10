@@ -11,6 +11,7 @@ import com.example.data.prefs.AspectRatioMode
 import com.example.data.prefs.BufferProfile
 import com.example.data.prefs.PreferredEngine
 import com.example.data.prefs.TimeshiftMode
+import com.example.data.prefs.PosterGridDensity
 import com.example.data.prefs.TvLayoutMode
 import com.example.data.prefs.TvModeOverride
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +183,7 @@ class BackupCryptoManager(
                     put("activePlaylistId", settings.activePlaylistId)
                     put("tvModeOverride", settings.tvModeOverride.key)
                     put("tvLayoutMode", settings.tvLayoutMode.key)
+                    put("posterGridDensity", settings.posterGridDensity.key)
                     put("bufferProfile", settings.bufferProfile.key)
                     put("preferredEngine", settings.preferredEngine.key)
                     put("timeshiftMode", settings.timeshiftMode.key)
@@ -364,6 +366,7 @@ class BackupCryptoManager(
                             activePlaylistId = s.optString("activePlaylistId", cur.activePlaylistId),
                             tvModeOverride = TvModeOverride.fromKey(s.optString("tvModeOverride")),
                             tvLayoutMode = TvLayoutMode.fromKey(s.optString("tvLayoutMode")),
+                            posterGridDensity = PosterGridDensity.fromKey(s.optString("posterGridDensity", cur.posterGridDensity.key)),
                             bufferProfile = BufferProfile.fromKey(s.optString("bufferProfile")),
                             preferredEngine = PreferredEngine.fromKey(s.optString("preferredEngine")),
                             timeshiftMode = TimeshiftMode.fromKey(s.optString("timeshiftMode")),

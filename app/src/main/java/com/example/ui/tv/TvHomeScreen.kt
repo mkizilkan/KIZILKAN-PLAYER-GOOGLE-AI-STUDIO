@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -88,6 +89,9 @@ import androidx.compose.runtime.collectAsState
 import com.example.data.db.CustomGroupEntity
 import com.example.data.db.PlaylistEntity
 import com.example.data.iptv.NowNextEpg
+import com.example.data.prefs.PosterGridDensity
+import com.example.ui.common.GridDensityCalculator
+import com.example.ui.common.GridDensityQuickButton
 import com.example.ui.theme.LocalKizilkanPalette
 import com.example.ui.viewmodel.AppSection
 import com.example.ui.viewmodel.CatalogUiState
@@ -113,6 +117,8 @@ fun TvHomeScreen(
     customGroups: List<CustomGroupEntity> = emptyList(),
     previewEnabled: Boolean,
     isFullscreenPlayerOpen: Boolean,
+    posterGridDensity: PosterGridDensity = PosterGridDensity.D4,
+    onSetPosterGridDensity: (PosterGridDensity) -> Unit = {},
     onSelectSection: (AppSection) -> Unit,
     onSelectPlaylist: (String) -> Unit,
     onSelectCategory: (String) -> Unit,
@@ -512,29 +518,50 @@ fun TvHomeScreen(
                 }
 
                 AppSection.VOD, AppSection.SERIES -> {
-                    Text(
-                        text = if (state.selectedSection == AppSection.VOD) "Filmler (${state.items.size})" else "Diziler (${state.items.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = palette.textPrimary,
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (state.selectedSection == AppSection.VOD) "Filmler (${state.items.size})" else "Diziler (${state.items.size})",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = palette.textPrimary
+                        )
+                        GridDensityQuickButton(
+                            density = posterGridDensity,
+                            onSelect = onSetPosterGridDensity,
+                            isTv = true
+                        )
+                    }
                     if (state.isLoadingItems) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = palette.primary)
                         }
                     } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(4),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            contentPadding = PaddingValues(6.dp)
-                        ) {
-                            items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
-                                TvPosterCard(
-                                    item = item,
-                                    onLongClick = { onLongClickItem(item) },
-                                    onClick = { onPlayItem(item) }
-                                )
+                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                            val spec = GridDensityCalculator.calculate(
+                                availableWidthDp = maxWidth.value,
+                                availableHeightDp = maxHeight.value,
+                                density = posterGridDensity,
+                                isTvMode = true,
+                                isLiveCard = false
+                            )
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(spec.columns),
+                                horizontalArrangement = Arrangement.spacedBy(spec.horizontalSpacing),
+                                verticalArrangement = Arrangement.spacedBy(spec.verticalSpacing),
+                                contentPadding = PaddingValues(6.dp),
+                                modifier = Modifier.fillMaxSize().testTag("tv_columns_poster_grid_${posterGridDensity.key}")
+                            ) {
+                                items(state.items, key = { "${it.playlistId}|${it.kind}|${it.itemId}|${it.rowId}" }) { item ->
+                                    TvAdaptivePosterCard(
+                                        item = item,
+                                        spec = spec,
+                                        onLongClick = { onLongClickItem(item) },
+                                        onClick = { onPlayItem(item) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -832,7 +859,7 @@ private fun TvLibraryListView(
  * the instant the user navigates away or opens fullscreen playback (zero dual connection).
  */
 @Composable
-private fun TvLivePreviewMiniPlayer(url: String) {
+internal fun TvLivePreviewMiniPlayer(url: String) {
     val context = LocalContext.current
     val exo = remember(context) {
         ExoPlayer.Builder(context).build().apply {

@@ -78,7 +78,10 @@ import com.example.data.prefs.AutoRefreshIntervals
 import com.example.data.prefs.BufferProfile
 import com.example.data.prefs.ColoredKey
 import com.example.data.prefs.ColoredRemoteAction
+import com.example.data.media.LocalMediaFolder
+import com.example.data.media.LocalMediaScanner
 import com.example.data.prefs.ParentalPolicy
+import com.example.data.prefs.PosterGridDensity
 import com.example.data.prefs.PreferredEngine
 import com.example.data.prefs.TimeshiftMode
 import com.example.data.prefs.TvLayoutMode
@@ -130,7 +133,9 @@ enum class AppSection(val key: String, val label: String) {
 data class LocalMediaEntry(
     val uri: Uri,
     val name: String,
-    val mimeType: String
+    val mimeType: String,
+    val sizeBytes: Long = -1L,
+    val folderUri: String = ""
 )
 
 data class PendingDuplicateAdd(
@@ -166,6 +171,7 @@ data class CatalogUiState(
     val epgTimeline: List<EpgProgramEntity> = emptyList(),
     val epgSelectedChannel: MediaItemEntity? = null,
     val localFiles: List<LocalMediaEntry> = emptyList(),
+    val localFolders: List<LocalMediaFolder> = emptyList(),
     val pendingPinAction: (() -> Unit)? = null,
     val digitBuffer: String = "",
     val streamHealthMap: Map<String, StreamHealthStatus> = emptyMap(),
@@ -439,7 +445,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             localMediaHydrated = true
             val st = prefs.settingsFlow.first()
             val stored = decodeLocalMediaEntries(st.localMediaJson)
-            if (stored.isEmpty()) return@launch
+            val storedFolders = LocalMediaScanner.decodeFolders(st.localMediaFoldersJson)
+            if (stored.isEmpty() && storedFolders.isEmpty()) return@launch
             val resolver = getApplication<Application>().contentResolver
             val grantedUris = runCatching {
                 resolver.persistedUriPermissions
@@ -448,18 +455,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .toSet()
             }.getOrDefault(emptySet())
 
+            val validFolders = storedFolders.filter { grantedUris.contains(it.treeUri.toString()) }
             val valid = mutableListOf<LocalMediaEntry>()
             val dropped = mutableListOf<LocalMediaEntry>()
             for (entry in stored) {
                 val uriStr = entry.uri.toString()
                 val ok = when {
+                    entry.folderUri.isNotBlank() -> grantedUris.contains(entry.folderUri)
                     entry.uri.scheme.equals("content", ignoreCase = true) -> grantedUris.contains(uriStr)
                     entry.uri.scheme.equals("file", ignoreCase = true) -> entry.uri.path?.let { java.io.File(it).exists() } == true
                     else -> true
                 }
                 if (ok) valid.add(entry) else dropped.add(entry)
             }
-            _catalogState.update { it.copy(localFiles = valid) }
+            _catalogState.update { it.copy(localFiles = valid, localFolders = validFolders) }
             if (dropped.isNotEmpty()) {
                 // H7: Hide revoked SAF URIs from UI without deleting persisted records from DataStore
                 flightRecorder.log(
@@ -951,7 +960,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             subtitle = "Yerel Dosya",
             streamUrl = entry.uri.toString(),
             isLive = false,
-            localUri = entry.uri
+            localUri = entry.uri,
+            localMimeType = entry.mimeType
         )
         launchPlayback(req, "Yerel Medya")
     }
@@ -1975,10 +1985,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun castLocalPhoto(entry: LocalMediaEntry) {
-        val ok = playbackCoordinator.castController.castLocalPhoto(entry.uri, entry.name, entry.mimeType)
-        showToast(if (ok) "Fotoğraf Chromecast'e gönderildi." else "Önce Chromecast cihazına bağlanın.")
+    fun castLocalMedia(entry: LocalMediaEntry) {
+        val ok = playbackCoordinator.castController.castLocalMedia(entry.uri, entry.name, entry.mimeType)
+        val kindLabel = when {
+            entry.mimeType.startsWith("image/", true) -> "Fotoğraf"
+            entry.mimeType.startsWith("audio/", true) -> "Ses"
+            else -> "Video"
+        }
+        showToast(if (ok) "$kindLabel Chromecast'e gönderildi." else "Önce üstteki Cast simgesinden Chromecast cihazına bağlanın.")
     }
+
+    fun castLocalPhoto(entry: LocalMediaEntry) = castLocalMedia(entry)
 
     // --- Proxy Pool & Stream Health Diagnostics ---
 
@@ -2127,15 +2144,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Local SAF Media (Persisted via DataStore + SAF permission cleanup H7) ---
 
     fun addLocalMediaEntry(uri: Uri, name: String, mimeType: String) {
-        val entry = LocalMediaEntry(uri, name, mimeType)
+        addLocalMediaEntries(listOf(LocalMediaEntry(uri, name, mimeType)))
+    }
+
+    fun addLocalMediaEntries(entries: List<LocalMediaEntry>) {
+        if (entries.isEmpty()) return
         var nextList: List<LocalMediaEntry> = emptyList()
         _catalogState.update { st ->
-            nextList = (listOf(entry) + st.localFiles).distinctBy { it.uri }.take(500)
+            nextList = (entries + st.localFiles).distinctBy { it.uri }.take(1500)
             st.copy(localFiles = nextList)
         }
         viewModelScope.launch(Dispatchers.IO) {
             prefs.update { it.copy(localMediaJson = encodeLocalMediaEntries(nextList)) }
         }
+        showToast("${entries.size} yerel medya eklendi")
+    }
+
+    fun addLocalMediaFolder(treeUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolver = getApplication<Application>().contentResolver
+            val folderName = LocalMediaScanner.resolveTreeDisplayName(resolver, treeUri)
+            val scanned = LocalMediaScanner.scanFolderTree(resolver, treeUri)
+            val folder = LocalMediaFolder(
+                treeUri = treeUri,
+                displayName = folderName,
+                itemCount = scanned.size,
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+            var nextFiles: List<LocalMediaEntry> = emptyList()
+            var nextFolders: List<LocalMediaFolder> = emptyList()
+            val folderKey = treeUri.toString()
+            _catalogState.update { st ->
+                val kept = st.localFiles.filterNot { it.folderUri == folderKey }
+                nextFiles = (scanned + kept).distinctBy { it.uri }.take(1500)
+                nextFolders = (listOf(folder) + st.localFolders.filterNot { it.treeUri == treeUri }).take(30)
+                st.copy(localFiles = nextFiles, localFolders = nextFolders)
+            }
+            prefs.update {
+                it.copy(
+                    localMediaJson = encodeLocalMediaEntries(nextFiles),
+                    localMediaFoldersJson = LocalMediaScanner.encodeFolders(nextFolders)
+                )
+            }
+            showToast("Klasör tarandı: $folderName (${scanned.size} medya)")
+        }
+    }
+
+    fun rescanLocalMediaFolder(treeUri: Uri) = addLocalMediaFolder(treeUri)
+
+    fun removeLocalMediaFolder(treeUri: Uri) {
+        val folderKey = treeUri.toString()
+        var nextFiles: List<LocalMediaEntry> = emptyList()
+        var nextFolders: List<LocalMediaFolder> = emptyList()
+        _catalogState.update { st ->
+            nextFiles = st.localFiles.filterNot { it.folderUri == folderKey }
+            nextFolders = st.localFolders.filterNot { it.treeUri == treeUri }
+            st.copy(localFiles = nextFiles, localFolders = nextFolders)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            prefs.update {
+                it.copy(
+                    localMediaJson = encodeLocalMediaEntries(nextFiles),
+                    localMediaFoldersJson = LocalMediaScanner.encodeFolders(nextFolders)
+                )
+            }
+        }
+        showToast("Klasör kaldırıldı")
     }
 
     fun removeLocalMediaEntry(uri: Uri) {
@@ -2162,7 +2242,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (idx > 0) sb.append(',')
             sb.append("{\"uri\":").append(SimpleJson.quote(e.uri.toString()))
                 .append(",\"name\":").append(SimpleJson.quote(e.name))
-                .append(",\"mime\":").append(SimpleJson.quote(e.mimeType)).append('}')
+                .append(",\"mime\":").append(SimpleJson.quote(e.mimeType))
+                .append(",\"size\":").append(e.sizeBytes)
+                .append(",\"folder\":").append(SimpleJson.quote(e.folderUri)).append('}')
         }
         sb.append(']')
         return sb.toString()
@@ -2179,7 +2261,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             LocalMediaEntry(
                 uri = uriStr.toUri(),
                 name = (m["name"] as? String)?.ifBlank { "Yerel Dosya" } ?: "Yerel Dosya",
-                mimeType = (m["mime"] as? String)?.ifBlank { "video/*" } ?: "video/*"
+                mimeType = (m["mime"] as? String)?.ifBlank { "video/*" } ?: "video/*",
+                sizeBytes = (m["size"] as? Number)?.toLong() ?: -1L,
+                folderUri = (m["folder"] as? String).orEmpty()
             )
         }
     }
@@ -2279,7 +2363,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setTvModeOverride(mode: TvModeOverride) { viewModelScope.launch { prefs.update { it.copy(tvModeOverride = mode) } } }
-    fun setTvLayout(layout: TvLayoutMode) { viewModelScope.launch { prefs.update { it.copy(tvLayoutMode = layout) } } }
+    fun setTvLayout(layout: TvLayoutMode) {
+        viewModelScope.launch {
+            prefs.update { it.copy(tvLayoutMode = layout) }
+            val prof = db.profileDao().getById(settings.value.activeProfileId)
+            if (prof != null) db.profileDao().upsert(prof.copy(tvLayout = layout.key))
+        }
+    }
+    fun setPosterGridDensity(density: PosterGridDensity) {
+        viewModelScope.launch {
+            prefs.update { it.copy(posterGridDensity = density) }
+        }
+    }
     fun setBufferProfile(profile: BufferProfile) { viewModelScope.launch { prefs.update { it.copy(bufferProfile = profile, fineBufferDelaySec = -1.0) } } }
     fun setFineBufferDelay(delaySec: Double?) {
         viewModelScope.launch {

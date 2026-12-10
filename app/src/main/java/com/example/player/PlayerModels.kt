@@ -32,6 +32,7 @@ data class PlaybackRequest(
     val headers: Map<String, String> = emptyMap(),
     val isLive: Boolean = true,
     val localUri: Uri? = null,
+    val localMimeType: String = "",
     val resumePositionMs: Long = 0L,
     val backupHosts: List<String> = emptyList(),
     val playlist: PlaylistEntity? = null
